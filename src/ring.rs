@@ -1,0 +1,278 @@
+use std::collections::VecDeque;
+use std::sync::Mutex;
+
+use bytes::Bytes;
+use serde::Serialize;
+
+/// A single timestamped item stored in the compressed ring buffer.
+#[derive(Clone, Debug)]
+pub struct Sample {
+    /// Wall-clock timestamp in milliseconds since the Unix epoch.
+    pub ts_ms: i64,
+    pub kind: SampleKind,
+}
+
+#[derive(Clone, Debug)]
+pub enum SampleKind {
+    /// A complete JPEG frame (from V4L2 MJPEG passthrough or software encoding).
+    Video { jpeg: Bytes },
+    /// Interleaved signed 16-bit little-endian PCM, optionally zstd-compressed.
+    Audio { data: Bytes, compressed: bool },
+}
+
+impl Sample {
+    pub fn len(&self) -> usize {
+        match &self.kind {
+            SampleKind::Video { jpeg } => jpeg.len(),
+            SampleKind::Audio { data, .. } => data.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RingStats {
+    pub bytes: usize,
+    pub max_bytes: usize,
+    pub utilization_pct: f64,
+    pub duration_ms: u64,
+    pub max_duration_ms: u64,
+    pub video_frames: u64,
+    pub audio_chunks: u64,
+    pub video_bytes: usize,
+    pub audio_bytes: usize,
+    pub oldest_ts_ms: Option<i64>,
+    pub newest_ts_ms: Option<i64>,
+    pub dropped: u64,
+    pub audio_compression: &'static str,
+}
+
+struct RingInner {
+    samples: VecDeque<Sample>,
+    bytes: usize,
+    video_bytes: usize,
+    audio_bytes: usize,
+    video_frames: u64,
+    audio_chunks: u64,
+    dropped: u64,
+    max_bytes: usize,
+    max_duration_ms: u64,
+    zstd_audio: bool,
+}
+
+/// Fixed-budget, chronological ring buffer of compressed video frames and audio chunks.
+///
+/// Oldest samples are evicted as soon as either the byte budget or the time window is exceeded.
+/// `Bytes` is reference-counted so snapshots and live viewers can share payloads cheaply.
+pub struct RingBuffer {
+    inner: Mutex<RingInner>,
+}
+
+impl RingBuffer {
+    pub fn new(max_duration_ms: u64, max_bytes: usize, zstd_audio: bool) -> Self {
+        assert!(max_duration_ms > 0);
+        assert!(max_bytes > 0);
+        Self {
+            inner: Mutex::new(RingInner {
+                samples: VecDeque::new(),
+                bytes: 0,
+                video_bytes: 0,
+                audio_bytes: 0,
+                video_frames: 0,
+                audio_chunks: 0,
+                dropped: 0,
+                max_bytes,
+                max_duration_ms,
+                zstd_audio,
+            }),
+        }
+    }
+
+    pub fn push(&self, sample: Sample) {
+        let mut inner = self.inner.lock().unwrap();
+        if sample.is_empty() {
+            return;
+        }
+        let len = sample.len();
+        match &sample.kind {
+            SampleKind::Video { .. } => {
+                inner.video_bytes += len;
+                inner.video_frames += 1;
+            }
+            SampleKind::Audio { .. } => {
+                inner.audio_bytes += len;
+                inner.audio_chunks += 1;
+            }
+        }
+        inner.bytes += len;
+        inner.samples.push_back(sample);
+        inner.evict();
+    }
+
+    pub fn set_limits(&self, max_duration_ms: u64, max_bytes: usize) {
+        assert!(max_duration_ms > 0);
+        assert!(max_bytes > 0);
+        let mut inner = self.inner.lock().unwrap();
+        inner.max_duration_ms = max_duration_ms;
+        inner.max_bytes = max_bytes;
+        inner.evict();
+    }
+
+    pub fn stats(&self) -> RingStats {
+        let inner = self.inner.lock().unwrap();
+        RingStats {
+            bytes: inner.bytes,
+            max_bytes: inner.max_bytes,
+            utilization_pct: (inner.bytes as f64 / inner.max_bytes as f64) * 100.0,
+            duration_ms: inner.duration_ms(),
+            max_duration_ms: inner.max_duration_ms,
+            video_frames: inner.video_frames,
+            audio_chunks: inner.audio_chunks,
+            video_bytes: inner.video_bytes,
+            audio_bytes: inner.audio_bytes,
+            oldest_ts_ms: inner.samples.front().map(|s| s.ts_ms),
+            newest_ts_ms: inner.samples.back().map(|s| s.ts_ms),
+            dropped: inner.dropped,
+            audio_compression: if inner.zstd_audio { "zstd" } else { "none" },
+        }
+    }
+
+    /// Returns all samples with `ts_ms >= since_ms` in chronological order, sharing payloads.
+    pub fn snapshot_since(&self, since_ms: i64) -> Vec<Sample> {
+        let inner = self.inner.lock().unwrap();
+        inner
+            .samples
+            .iter()
+            .filter(|s| s.ts_ms >= since_ms)
+            .cloned()
+            .collect()
+    }
+}
+
+impl RingInner {
+    fn duration_ms(&self) -> u64 {
+        match (self.samples.front(), self.samples.back()) {
+            (Some(first), Some(last)) => last.ts_ms.saturating_sub(first.ts_ms).max(0) as u64,
+            _ => 0,
+        }
+    }
+
+    fn evict(&mut self) {
+        let newest = self.samples.back().map(|s| s.ts_ms).unwrap_or(0);
+        while self.bytes > self.max_bytes
+            || (self.samples.len() > 1
+                && newest.saturating_sub(self.samples.front().unwrap().ts_ms)
+                    > self.max_duration_ms as i64)
+        {
+            let Some(old) = self.samples.pop_front() else {
+                break;
+            };
+            let len = old.len();
+            self.bytes -= len;
+            match old.kind {
+                SampleKind::Video { .. } => {
+                    self.video_bytes -= len;
+                    self.video_frames -= 1;
+                }
+                SampleKind::Audio { .. } => {
+                    self.audio_bytes -= len;
+                    self.audio_chunks -= 1;
+                }
+            }
+            self.dropped += 1;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn video(ts_ms: i64, size: usize) -> Sample {
+        Sample {
+            ts_ms,
+            kind: SampleKind::Video {
+                jpeg: Bytes::from(vec![0xFF; size]),
+            },
+        }
+    }
+
+    fn audio(ts_ms: i64, size: usize) -> Sample {
+        Sample {
+            ts_ms,
+            kind: SampleKind::Audio {
+                data: Bytes::from(vec![0x11; size]),
+                compressed: true,
+            },
+        }
+    }
+
+    #[test]
+    fn evicts_by_duration() {
+        let ring = RingBuffer::new(1000, 1_000_000, true);
+        for ts in [0, 200, 400, 600, 800, 1000, 1200] {
+            ring.push(video(ts, 10));
+        }
+        let stats = ring.stats();
+        assert_eq!(stats.video_frames, 6);
+        assert_eq!(stats.oldest_ts_ms, Some(200));
+        assert_eq!(stats.newest_ts_ms, Some(1200));
+        assert_eq!(stats.duration_ms, 1000);
+        assert_eq!(stats.bytes, 60);
+        assert_eq!(stats.dropped, 1);
+    }
+
+    #[test]
+    fn evicts_by_bytes() {
+        let ring = RingBuffer::new(60_000, 35, true);
+        for ts in [0, 100, 200, 300] {
+            ring.push(audio(ts, 10));
+        }
+        let stats = ring.stats();
+        assert_eq!(stats.audio_chunks, 3);
+        assert_eq!(stats.bytes, 30);
+        assert_eq!(stats.oldest_ts_ms, Some(100));
+        assert_eq!(stats.dropped, 1);
+    }
+
+    #[test]
+    fn snapshot_and_stats() {
+        let ring = RingBuffer::new(10_000, 10_000, false);
+        ring.push(audio(100, 4));
+        ring.push(video(110, 8));
+        ring.push(audio(120, 4));
+        ring.push(video(130, 9));
+
+        let snap = ring.snapshot_since(115);
+        assert_eq!(snap.len(), 2);
+        assert_eq!(snap[0].ts_ms, 120);
+        assert_eq!(snap[1].len(), 9);
+        assert_eq!(ring.stats().video_frames, 2);
+        assert_eq!(ring.stats().audio_compression, "none");
+    }
+
+    #[test]
+    fn limits_can_be_tightened_at_runtime() {
+        let ring = RingBuffer::new(10_000, 10_000, true);
+        for ts in 0..10 {
+            ring.push(video(ts * 100, 20));
+        }
+        ring.set_limits(300, 100);
+        let stats = ring.stats();
+        assert_eq!(stats.max_duration_ms, 300);
+        assert_eq!(stats.max_bytes, 100);
+        assert!(stats.duration_ms <= 300);
+        assert!(stats.bytes <= 100);
+    }
+
+    #[test]
+    fn oversized_sample_is_dropped() {
+        let ring = RingBuffer::new(1000, 10, true);
+        ring.push(video(1, 100));
+        assert_eq!(ring.stats().bytes, 0);
+        assert_eq!(ring.stats().dropped, 1);
+    }
+}

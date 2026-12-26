@@ -1,0 +1,39 @@
+[Unit]
+Description=Cam Recorder - V4L2 capture daemon with compressed ring buffer
+After=network-online.target sound.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=camrecorder
+Group=camrecorder
+WorkingDirectory=/opt/cam-recorder
+Environment=RUST_LOG=info
+ExecStart=/opt/cam-recorder/cam-recorder --config /etc/cam-recorder/config.toml
+
+# The service account needs access to /dev/video* and /dev/snd/*.
+SupplementaryGroups=video audio
+
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=10
+KillSignal=SIGTERM
+
+# Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictRealtime=true
+SystemCallArchitectures=native
+ReadWritePaths=/var/lib/cam-recorder
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

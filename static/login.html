@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>Cam Recorder — Sign in</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body class="login-page">
+  <main class="login-card">
+    <div class="brand">
+      <span class="brand-dot"></span>
+      <h1>Cam Recorder</h1>
+    </div>
+    <p class="subtitle">Secure V4L2 capture &amp; ring-buffer recorder</p>
+    <form method="post" action="/login" autocomplete="on">
+      <label for="username">Username</label>
+      <input id="username" name="username" type="text" required autofocus autocomplete="username" maxlength="128">
+      <label for="password">Password</label>
+      <input id="password" name="password" type="password" required autocomplete="current-password">
+      <p class="error" id="error" role="alert">__LOGIN_ERROR__</p>
+      <button type="submit" class="btn primary full">Sign in</button>
+    </form>
+    <p class="footnote">TLS encrypted · session authenticated · CSRF protected</p>
+  </main>
+</body>
+</html>

@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <meta name="csrf-token" content="__CSRF_TOKEN__">
+  <title>Cam Recorder</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-dot" id="live-dot"></span>
+      <h1>Cam Recorder</h1>
+      <span class="badge" id="tls-badge">HTTPS</span>
+    </div>
+    <div class="top-actions">
+      <span class="muted" id="clock"></span>
+      <span class="user" id="user"></span>
+      <button class="btn ghost" id="logout-btn" type="button">Sign out</button>
+    </div>
+  </header>
+
+  <main class="grid">
+    <section class="col-left">
+      <div class="card">
+        <div class="card-head">
+          <h2>Live view</h2>
+          <span class="pill" id="live-format">connecting…</span>
+        </div>
+        <div class="viewer">
+          <img id="live-img" src="/api/stream.mjpeg" alt="Live camera feed">
+          <div class="viewer-overlay"><span id="live-state">LIVE</span></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>Persist to disk</h2>
+          <span class="pill accent">on demand</span>
+        </div>
+        <p class="hint">Export a clip from the compressed ring buffer. Persisting does not interrupt recording.</p>
+        <form id="persist-form" class="form-row">
+          <div class="field">
+            <label for="persist-seconds">Last seconds</label>
+            <select id="persist-seconds">
+              <option value="10">10 seconds</option>
+              <option value="30" selected>30 seconds</option>
+              <option value="60">60 seconds</option>
+              <option value="120">120 seconds</option>
+              <option value="">Entire ring</option>
+            </select>
+          </div>
+          <div class="field grow">
+            <label for="persist-label">Label (optional)</label>
+            <input id="persist-label" type="text" maxlength="48" placeholder="incident-front-door">
+          </div>
+          <button class="btn primary" type="submit" id="persist-btn">Persist now</button>
+        </form>
+        <p class="status-line" id="persist-msg" role="status"></p>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>Ring buffer configuration</h2>
+        </div>
+        <form id="ring-form" class="form-row">
+          <div class="field">
+            <label for="ring-seconds">Duration (seconds)</label>
+            <input id="ring-seconds" type="number" min="1" max="3600" required>
+          </div>
+          <div class="field">
+            <label for="ring-mib">Memory budget (MiB)</label>
+            <input id="ring-mib" type="number" min="1" max="4096" required>
+          </div>
+          <button class="btn" type="submit" id="ring-btn">Apply limits</button>
+        </form>
+        <p class="status-line" id="ring-msg" role="status"></p>
+      </div>
+    </section>
+
+    <section class="col-right">
+      <div class="card">
+        <div class="card-head">
+          <h2>Ring buffer</h2>
+          <span class="pill" id="ring-compression">—</span>
+        </div>
+        <div class="meter">
+          <div class="meter-label"><span>Memory</span><span id="mem-text">—</span></div>
+          <div class="meter-track"><div class="meter-fill" id="mem-bar"></div></div>
+        </div>
+        <dl class="stats">
+          <div><dt>Coverage</dt><dd id="stat-coverage">—</dd></div>
+          <div><dt>Video frames</dt><dd id="stat-frames">—</dd></div>
+          <div><dt>Audio chunks</dt><dd id="stat-audio">—</dd></div>
+          <div><dt>Evicted</dt><dd id="stat-dropped">—</dd></div>
+        </dl>
+      </div>
+
+      <div class="card">
+        <div class="card-head"><h2>Capture source</h2></div>
+        <dl class="stats">
+          <div><dt>Device</dt><dd id="src-device">—</dd></div>
+          <div><dt>Format</dt><dd id="src-format">—</dd></div>
+          <div><dt>JPEG</dt><dd id="src-jpeg">—</dd></div>
+          <div><dt>Audio</dt><dd id="src-audio">—</dd></div>
+          <div><dt>Frames / errors</dt><dd id="src-errors">—</dd></div>
+        </dl>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>Persist jobs</h2>
+          <span class="pill" id="job-count">0</span>
+        </div>
+        <ul class="list" id="job-list"><li class="empty">No jobs yet</li></ul>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>Recordings</h2>
+          <span class="pill" id="rec-count">0</span>
+        </div>
+        <ul class="list" id="rec-list"><li class="empty">No recordings yet</li></ul>
+      </div>
+    </section>
+  </main>
+
+  <dialog id="player-dialog" class="player-dialog">
+    <div class="card-head">
+      <h2 id="player-title">Playback</h2>
+      <button class="btn ghost" id="player-close" type="button">Close</button>
+    </div>
+    <video id="player-video" controls playsinline></video>
+  </dialog>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
