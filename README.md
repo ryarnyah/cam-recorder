@@ -101,6 +101,10 @@ ALSA (hw:0 / default) --[s16le]--> [zstd] --------/          |
                                                                                    -> ffmpeg -> recordings/*.mp4
 ```
 
+## Decisions
+
+Architecture decisions are recorded in [docs/adrs](docs/adrs/README.md).
+
 ## Development
 
 ```sh
