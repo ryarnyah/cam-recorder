@@ -94,8 +94,8 @@ async fn main() -> Result<()> {
         );
     }
 
+let auth = Arc::new(Auth::new(&cfg.web)?);
     let tls_config = web::load_tls_config(&cfg.web.tls_cert, &cfg.web.tls_key)?;
-    let auth = Arc::new(Auth::new(&cfg.web)?);
     let zstd_audio = cfg.ring.audio_compression == "zstd";
     let ring = Arc::new(RingBuffer::new(
         cfg.ring_duration_ms(),

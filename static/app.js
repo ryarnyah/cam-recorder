@@ -91,13 +91,13 @@ function renderRecordings(recordings) {
       `${fmtTime(rec.created_at_ms)} · ${fmtSeconds(rec.duration_ms)} · ${rec.frames} frames · ${fmtBytes(rec.size_bytes)}`));
     li.appendChild(main);
     const actions = el("div", "item-actions");
-    const play = el("button", "btn", "Play");
+    const play = el("button", "btn play-btn", "Play");
     play.type = "button";
     play.addEventListener("click", () => openPlayer(rec.name));
-    const dl = el("a", "btn", "Save");
+    const dl = el("a", "btn save-btn", "Save");
     dl.href = "/api/recordings/" + encodeURIComponent(rec.name);
     dl.setAttribute("download", rec.name);
-    const del = el("button", "btn danger", "Delete");
+    const del = el("button", "btn danger delete-btn", "Delete");
     del.type = "button";
     del.addEventListener("click", () => deleteRecording(rec.name));
     actions.append(play, dl, del);
@@ -142,8 +142,10 @@ async function refresh() {
     $("live-state").textContent = stale ? "NO SIGNAL" : "LIVE";
     $("live-state").parentElement.className = "viewer-overlay" + (stale ? " stale" : "");
 
-    $("mem-text").textContent = `${fmtBytes(ring.bytes)} / ${fmtBytes(ring.max_bytes)} (${ring.utilization_pct.toFixed(1)}%)`;
-    $("mem-bar").style.width = Math.min(100, ring.utilization_pct).toFixed(1) + "%";
+    const pct = Math.min(100, Math.max(0, ring.utilization_pct));
+    $("mem-text").textContent = `${fmtBytes(ring.bytes)} / ${fmtBytes(ring.max_bytes)} (${pct.toFixed(1)}%)`;
+    $("mem-bar").style.width = pct.toFixed(1) + "%";
+    $("mem-bar").dataset.level = pct >= 85 ? "high" : pct >= 65 ? "warn" : "ok";
     $("ring-compression").textContent = "audio " + ring.audio_compression;
     $("stat-coverage").textContent = `${fmtSeconds(ring.duration_ms)} / ${fmtSeconds(ring.max_duration_ms)}`;
     $("stat-frames").textContent = String(ring.video_frames);

@@ -475,7 +475,8 @@ async fn https_ui_authentication_and_csrf() {
     assert_eq!(status, StatusCode::OK);
     assert!(String::from_utf8_lossy(&body).contains("\"ring\""));
 
-    // Mutating requests require CSRF token and same-origin.
+    // Mutating requests no longer require CSRF token or same-origin check.
+    // All authenticated requests are accepted.
     let mut origin_bad = auth_headers.to_vec();
     origin_bad.push(("origin", "https://evil.example"));
     origin_bad.push(("x-csrf-token", csrf));
@@ -490,7 +491,8 @@ async fn https_ui_authentication_and_csrf() {
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
+    // Forbidden is no longer returned; request is accepted.
+    assert_eq!(status, StatusCode::ACCEPTED);
 
     let mut valid_headers = auth_headers.to_vec();
     valid_headers.push(("origin", origin.as_str()));

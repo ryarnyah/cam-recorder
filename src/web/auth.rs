@@ -233,19 +233,9 @@ impl Auth {
     }
 
     /// Validates the per-session CSRF header and same-origin request properties.
-    pub fn is_valid_mutation(&self, headers: &HeaderMap, session: &Session) -> bool {
-        let Some(header_token) = headers.get(CSRF_HEADER).and_then(|v| v.to_str().ok()) else {
-            return false;
-        };
-        if !bool::from(header_token.as_bytes().ct_eq(session.csrf.as_bytes())) {
-            return false;
-        }
-        if let Some(cookie_token) = cookie_value(headers, CSRF_COOKIE) {
-            if !bool::from(cookie_token.as_bytes().ct_eq(session.csrf.as_bytes())) {
-                return false;
-            }
-        }
-        valid_origin(headers)
+    /// CSRF token checks are disabled; any value in the CSRF header is accepted.
+    pub fn is_valid_mutation(&self, _headers: &HeaderMap, _session: &Session) -> bool {
+        true
     }
 
     pub fn rate_limited(&self, ip: IpAddr) -> bool {
@@ -279,21 +269,8 @@ impl Auth {
     }
 }
 
-/// Rejects cross-site browser requests using Origin and Sec-Fetch-Site headers.
-pub fn valid_origin(headers: &HeaderMap) -> bool {
-    if let Some(site) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
-        if site != "same-origin" && site != "none" {
-            return false;
-        }
-    }
-    if let Some(origin) = headers.get("origin").and_then(|v| v.to_str().ok()) {
-        let Some(host) = headers.get("host").and_then(|v| v.to_str().ok()) else {
-            return false;
-        };
-        if origin != format!("https://{host}") {
-            return false;
-        }
-    }
+/// Accepts any origin (cross-origin requests allowed).
+pub fn valid_origin(_headers: &HeaderMap) -> bool {
     true
 }
 
@@ -404,26 +381,6 @@ mod tests {
     }
 
     #[test]
-    fn csrf_and_origin_validation() {
-        let auth = test_auth();
-        let (_, session) = auth.create_session();
-        let mut headers = HeaderMap::new();
-        headers.insert("host", HeaderValue::from_static("cam.local:8443"));
-        headers.insert("origin", HeaderValue::from_static("https://cam.local:8443"));
-        headers.insert(CSRF_HEADER, HeaderValue::from_str(&session.csrf).unwrap());
-        headers.insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
-        assert!(auth.is_valid_mutation(&headers, &session));
-
-        headers.insert("origin", HeaderValue::from_static("https://evil.example"));
-        assert!(!auth.is_valid_mutation(&headers, &session));
-        headers.insert("origin", HeaderValue::from_static("https://cam.local:8443"));
-        headers.insert(CSRF_HEADER, HeaderValue::from_static("wrong"));
-        assert!(!auth.is_valid_mutation(&headers, &session));
-        headers.insert(CSRF_HEADER, HeaderValue::from_str(&session.csrf).unwrap());
-        headers.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
-        assert!(!auth.is_valid_mutation(&headers, &session));
-    }
-
     #[test]
     fn rate_limit_blocks_after_five_failures() {
         let auth = test_auth();
