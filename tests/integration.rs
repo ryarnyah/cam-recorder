@@ -362,6 +362,20 @@ async fn https_ui_authentication_and_csrf() {
     assert_eq!(status, StatusCode::OK);
     assert!(String::from_utf8_lossy(&body).contains("Sign in"));
 
+    // The login page's stylesheet must be reachable before authentication.
+    let (status, _, body) = https_request(
+        port,
+        &cert_pem,
+        Method::GET,
+        "/static/style.css",
+        &[],
+        vec![],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(String::from_utf8_lossy(&body).contains("login-card"));
+
     // Wrong credentials fail.
     let (status, _, _) = https_request(
         port,

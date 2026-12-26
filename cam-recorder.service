@@ -32,6 +32,7 @@ LockPersonality=true
 MemoryDenyWriteExecute=true
 RestrictRealtime=true
 SystemCallArchitectures=native
+# storage.dir in config.toml must be inside this writable path.
 ReadWritePaths=/var/lib/cam-recorder
 UMask=0077
 

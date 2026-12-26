@@ -2,6 +2,10 @@
 
 const csrfToken = document.querySelector('meta[name="csrf-token"]').getAttribute("content") || "";
 const $ = (id) => document.getElementById(id);
+let ringInputsDirty = false;
+for (const id of ["ring-seconds", "ring-mib"]) {
+  $(id).addEventListener("input", () => { ringInputsDirty = true; });
+}
 
 function setStatus(el, text, kind) {
   el.textContent = text;
@@ -154,8 +158,10 @@ async function refresh() {
       : "disabled / unavailable";
     $("src-errors").textContent = `${video.frames} / ${video.errors + data.audio_errors}`;
 
-    $("ring-seconds").value = String(Math.round(ring.max_duration_ms / 1000));
-    $("ring-mib").value = String(Math.round(ring.max_bytes / 1048576));
+    if (!ringInputsDirty) {
+      $("ring-seconds").value = String(Math.round(ring.max_duration_ms / 1000));
+      $("ring-mib").value = String(Math.round(ring.max_bytes / 1048576));
+    }
     renderJobs(data.jobs);
     renderRecordings(data.recordings);
   } catch (e) {
@@ -206,6 +212,7 @@ $("ring-form").addEventListener("submit", async (e) => {
     });
     const body = await res.json();
     setStatus($("ring-msg"), res.ok ? "Limits applied" : (body.error || "Rejected"), res.ok ? "ok" : "err");
+    if (res.ok) ringInputsDirty = false;
     refresh();
   } catch (err) {
     setStatus($("ring-msg"), String(err), "err");

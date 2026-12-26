@@ -1,6 +1,6 @@
 //! Password authentication, HMAC-signed sessions, CSRF and login rate limiting.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -25,6 +25,7 @@ pub const CSRF_HEADER: &str = "x-csrf-token";
 
 const MAX_FAILED_ATTEMPTS: u32 = 5;
 const ATTEMPT_WINDOW: Duration = Duration::from_secs(60);
+const MAX_REVOKED_SESSIONS: usize = 65_536;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Session {
@@ -96,7 +97,8 @@ pub struct Auth {
     secret: [u8; 32],
     ttl_secs: u64,
     attempts: Mutex<HashMap<IpAddr, Attempt>>,
-    revoked: Mutex<HashSet<[u8; 32]>>,
+    /// SHA-256 of revoked session tokens -> token expiry in ms since Unix epoch.
+    revoked: Mutex<HashMap<[u8; 32], i64>>,
 }
 
 impl Auth {
@@ -129,7 +131,7 @@ impl Auth {
             secret,
             ttl_secs: cfg.session_ttl_secs,
             attempts: Mutex::new(HashMap::new()),
-            revoked: Mutex::new(HashSet::new()),
+            revoked: Mutex::new(HashMap::new()),
         })
     }
 
@@ -170,16 +172,37 @@ impl Auth {
     /// Revokes a session token so it cannot be replayed after logout.
     pub fn revoke(&self, token: &str) {
         let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
-        let mut revoked = self.revoked.lock().unwrap();
-        if revoked.len() > 4096 {
-            revoked.clear();
+        let now = now_ms();
+        // Only unexpired tokens need revocation; parse the signed expiry from the token so
+        // entries can be pruned safely once they would no longer pass verify_session().
+        let expires_ms = token
+            .split('.')
+            .next()
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(now + (self.ttl_secs as i64) * 1000)
+            .min(now + 86_400_000 * 31);
+        if expires_ms <= now {
+            return; // already expired; verify_session() rejects it anyway
         }
-        revoked.insert(digest);
+        let mut revoked = self.revoked.lock().unwrap();
+        revoked.retain(|_, expires| *expires > now);
+        if revoked.len() >= MAX_REVOKED_SESSIONS {
+            // Extremely unlikely in normal use; drop the entry closest to expiry rather than
+            // clearing all revocations (which would resurrect logged-out sessions).
+            if let Some(oldest) = revoked
+                .iter()
+                .min_by_key(|(_, expires)| **expires)
+                .map(|(digest, _)| *digest)
+            {
+                revoked.remove(&oldest);
+            }
+        }
+        revoked.insert(digest, expires_ms);
     }
 
     pub fn verify_session(&self, token: &str) -> Option<Session> {
         let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
-        if self.revoked.lock().unwrap().contains(&digest) {
+        if self.revoked.lock().unwrap().contains_key(&digest) {
             return None;
         }
         let parts: Vec<&str> = token.split('.').collect();
@@ -360,6 +383,24 @@ mod tests {
         assert!(auth.verify_session(&token).is_some());
         auth.revoke(&token);
         assert!(auth.verify_session(&token).is_none());
+    }
+
+    #[test]
+    fn revocations_survive_many_logouts_and_prune_expired_entries() {
+        let auth = test_auth();
+        let tokens: Vec<String> = (0..5000).map(|_| auth.create_session().0).collect();
+        for token in &tokens {
+            auth.revoke(token);
+        }
+        // None of the revoked sessions may become valid again.
+        for token in &tokens {
+            assert!(auth.verify_session(token).is_none());
+        }
+        // Expired revocations are pruned on the next revoke without dropping live ones.
+        let expired = "1.AAAA.AAAA.AAAA".to_string();
+        auth.revoke(&expired);
+        assert_eq!(auth.revoked.lock().unwrap().len(), 5000);
+        assert!(auth.verify_session(&tokens[0]).is_none());
     }
 
     #[test]

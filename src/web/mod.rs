@@ -24,7 +24,7 @@ use bytes::Bytes;
 use futures_util::stream;
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpStream;
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 use tower::ServiceExt;
 use tower_http::services::ServeFile;
 use tracing::{info, warn};
@@ -37,6 +37,10 @@ use crate::web::auth::{
     Auth, SESSION_COOKIE, clear_csrf_cookie, clear_session_cookie, cookie_value, csrf_cookie,
     login_delay, session_cookie,
 };
+
+const MAX_CONNECTIONS: usize = 512;
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
 
 const LOGIN_HTML: &str = include_str!("../../static/login.html");
 const DASHBOARD_HTML: &str = include_str!("../../static/index.html");
@@ -113,8 +117,6 @@ pub struct LoginForm {
 pub fn router(state: Arc<AppState>) -> Router {
     let protected = Router::new()
         .route("/", get(dashboard))
-        .route("/static/style.css", get(style_css))
-        .route("/static/app.js", get(app_js))
         .route("/logout", post(logout))
         .route("/api/status", get(status))
         .route("/api/stream.mjpeg", get(stream_mjpeg))
@@ -128,6 +130,10 @@ pub fn router(state: Arc<AppState>) -> Router {
 
     Router::new()
         .route("/login", get(login_page).post(login_post))
+        // Static assets are public so the unauthenticated login page is styled too.
+        // They contain no secrets; all sensitive data lives behind require_auth.
+        .route("/static/style.css", get(style_css))
+        .route("/static/app.js", get(app_js))
         .merge(protected)
         .fallback(not_found)
         .layer(middleware::from_fn(security_headers))
@@ -357,35 +363,32 @@ async fn status(State(state): State<Arc<AppState>>) -> Json<StatusResponse> {
 
 async fn stream_mjpeg(State(state): State<Arc<AppState>>) -> Response {
     let rx = state.live_tx.subscribe();
+    let mut interval = tokio::time::interval(Duration::from_millis(66));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let s = stream::unfold(
-        (
-            rx,
-            None::<Bytes>,
-            tokio::time::interval(Duration::from_millis(66)),
-            0u32,
-        ),
-        |(mut rx, last, mut interval, ticks)| async move {
+        (rx, None::<Bytes>, interval, 0u32),
+        |(mut rx, last, mut interval, idle_ticks)| async move {
+            let mut idle_ticks = idle_ticks;
             loop {
                 tokio::select! {
                     _ = interval.tick() => {
                         let current = rx.borrow_and_update().clone();
-                        if let Some(frame) = current {
-                            if last.as_ref() != Some(&frame) {
-                                let mut chunk = Vec::with_capacity(frame.len() + 96);
-                                chunk.extend_from_slice(
-                                    b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: ",
-                                );
-                                chunk.extend_from_slice(frame.len().to_string().as_bytes());
-                                chunk.extend_from_slice(b"\r\n\r\n");
-                                chunk.extend_from_slice(&frame);
-                                chunk.extend_from_slice(b"\r\n");
-                                return Some((
-                                    Ok::<Bytes, Infallible>(Bytes::from(chunk)),
-                                    (rx, Some(frame), interval, 0),
-                                ));
-                            }
+                        if let Some(frame) = current.filter(|f| last.as_ref() != Some(f)) {
+                            let mut chunk = Vec::with_capacity(frame.len() + 96);
+                            chunk.extend_from_slice(
+                                b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: ",
+                            );
+                            chunk.extend_from_slice(frame.len().to_string().as_bytes());
+                            chunk.extend_from_slice(b"\r\n\r\n");
+                            chunk.extend_from_slice(&frame);
+                            chunk.extend_from_slice(b"\r\n");
+                            return Some((
+                                Ok::<Bytes, Infallible>(Bytes::from(chunk)),
+                                (rx, Some(frame), interval, 0),
+                            ));
                         }
-                        if ticks >= 30 {
+                        idle_ticks += 1;
+                        if idle_ticks >= 30 {
                             return Some((
                                 Ok(Bytes::from_static(
                                     b"--frame\r\nContent-Type: text/plain\r\n\r\nkeepalive\r\n",
@@ -393,12 +396,14 @@ async fn stream_mjpeg(State(state): State<Arc<AppState>>) -> Response {
                                 (rx, last, interval, 0),
                             ));
                         }
-                        return Some((Ok(Bytes::new()), (rx, last, interval, ticks + 1)));
                     }
                     changed = rx.changed() => {
                         if changed.is_err() {
                             return None;
                         }
+                        // Consume the notification; otherwise rx.changed() would spin
+                        // whenever frames arrive faster than the 66 ms pacing interval.
+                        let _ = rx.borrow_and_update();
                     }
                 }
             }
@@ -555,6 +560,7 @@ pub async fn serve_tls(
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls_config));
     let router = router(state);
     let conn_shutdown = watch::channel(false).0;
+    let conn_slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     let mut tasks = tokio::task::JoinSet::new();
     info!(bind = %bind, "HTTPS server listening");
 
@@ -562,15 +568,25 @@ pub async fn serve_tls(
         tokio::select! {
             res = listener.accept() => {
                 let (stream, peer): (TcpStream, SocketAddr) = res?;
+                // Reap finished connections without ever blocking the accept loop on live ones
+                // (e.g. long-lived MJPEG streams).
+                while let Some(res) = tasks.try_join_next() {
+                    if let Err(e) = res {
+                        tracing::warn!("connection task panicked: {e}");
+                    }
+                }
+                // Bound concurrent connections without waiting for an existing one to end.
+                let Ok(permit) = Arc::clone(&conn_slots).try_acquire_owned() else {
+                    tracing::warn!(%peer, "connection limit reached; rejecting connection");
+                    continue;
+                };
                 let acceptor = acceptor.clone();
                 let router = router.clone();
                 let mut shutdown_rx = conn_shutdown.subscribe();
                 tasks.spawn(async move {
+                    let _permit = permit;
                     let _ = handle_connection(stream, peer, acceptor, router, &mut shutdown_rx).await;
                 });
-                while tasks.len() > 512 {
-                    tasks.join_next().await;
-                }
             }
             _ = shutdown.changed() => {
                 info!("shutdown requested; stopping HTTPS listener");
@@ -594,15 +610,21 @@ async fn handle_connection(
     shutdown: &mut watch::Receiver<bool>,
 ) -> Result<()> {
     let _ = stream.set_nodelay(true);
-    let tls = match acceptor.accept(stream).await {
-        Ok(tls) => tls,
-        Err(e) => {
+    let tls = match tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await {
+        Ok(Ok(tls)) => tls,
+        Ok(Err(e)) => {
             tracing::debug!(%peer, "TLS handshake failed: {e}");
+            return Ok(());
+        }
+        Err(_) => {
+            tracing::debug!(%peer, "TLS handshake timed out");
             return Ok(());
         }
     };
     let io = hyper_util::rt::TokioIo::new(tls);
     let conn = hyper::server::conn::http1::Builder::new()
+        .timer(hyper_util::rt::TokioTimer::new())
+        .header_read_timeout(HEADER_READ_TIMEOUT)
         .serve_connection(io, ConnService { router, peer });
     let mut conn = std::pin::pin!(conn);
     tokio::select! {

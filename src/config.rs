@@ -148,10 +148,15 @@ impl Default for StorageConfig {
 }
 
 impl Config {
-    pub fn load(path: Option<&Path>) -> Result<Self> {
-        let path = path.map(Path::to_path_buf).unwrap_or_else(|| {
+    /// Resolves the effective config path from CLI argument, `CAMREC_CONFIG`, or default.
+    pub fn resolve_path(path: Option<&Path>) -> PathBuf {
+        path.map(Path::to_path_buf).unwrap_or_else(|| {
             PathBuf::from(std::env::var("CAMREC_CONFIG").unwrap_or(DEFAULT_CONFIG_PATH.to_string()))
-        });
+        })
+    }
+
+    pub fn load(path: Option<&Path>) -> Result<Self> {
+        let path = Self::resolve_path(path);
 
         let mut cfg = if path.exists() {
             let text = std::fs::read_to_string(&path)

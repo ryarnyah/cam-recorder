@@ -78,11 +78,7 @@ async fn main() -> Result<()> {
     cfg.validate()?;
 
     if cfg.web.password.is_some() {
-        if let Ok(meta) = std::fs::metadata(
-            cli.config
-                .as_deref()
-                .unwrap_or(std::path::Path::new("config.toml")),
-        ) {
+        if let Ok(meta) = std::fs::metadata(Config::resolve_path(cli.config.as_deref())) {
             if meta.permissions().mode() & 0o077 != 0 {
                 warn!(
                     "config file is group/world-readable while containing a plaintext password; chmod 600 it"

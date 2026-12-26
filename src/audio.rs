@@ -78,6 +78,7 @@ struct Alsa {
     pcm_prepare: Symbol<'static, unsafe extern "C" fn(*mut c_void) -> c_int>,
     pcm_readi: Symbol<'static, unsafe extern "C" fn(*mut c_void, *mut c_void, c_ulong) -> c_long>,
     pcm_recover: Symbol<'static, unsafe extern "C" fn(*mut c_void, c_int, c_int) -> c_int>,
+    pcm_nonblock: Symbol<'static, unsafe extern "C" fn(*mut c_void, c_int) -> c_int>,
     strerror: Symbol<'static, unsafe extern "C" fn(c_int) -> *const c_char>,
 }
 
@@ -165,6 +166,10 @@ impl Alsa {
                         pcm_recover: sym!(
                             "snd_pcm_recover",
                             unsafe extern "C" fn(*mut c_void, c_int, c_int) -> c_int
+                        ),
+                        pcm_nonblock: sym!(
+                            "snd_pcm_nonblock",
+                            unsafe extern "C" fn(*mut c_void, c_int) -> c_int
                         ),
                         strerror: sym!(
                             "snd_strerror",
@@ -277,6 +282,15 @@ pub fn start(
             return Err(e);
         }
     };
+    // Non-blocking reads return -EAGAIN when no audio is ready, so the capture loop
+    // checks the stop flag regularly and shuts down promptly even if the device stalls.
+    let rc = unsafe { (alsa.pcm_nonblock)(pcm, 1) };
+    if rc < 0 {
+        warn!(
+            "snd_pcm_nonblock failed ({}); shutdown may be delayed",
+            alsa.error(rc)
+        );
+    }
 
     let period_frames = ((rate as u64 * opts.chunk_ms) / 1000).max(64) as usize;
     let frame_bytes = opts.channels as usize * 2;

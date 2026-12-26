@@ -1,13 +1,16 @@
 //! On-demand persistence of ring-buffer contents into playable media files via ffmpeg.
 
 use std::ffi::OsString;
+use std::io::SeekFrom;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use futures_util::future::{join_all, try_join_all};
 use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncSeekExt, AsyncWriteExt, BufWriter};
 use tokio::sync::{Mutex, Semaphore};
 use tracing::{error, warn};
 use uuid::Uuid;
@@ -18,6 +21,10 @@ use crate::ring::{RingBuffer, Sample, SampleKind};
 use crate::v4l2::now_ms;
 
 const MAX_JOBS: usize = 20;
+const MAX_STATUS_RECORDINGS: usize = 200;
+const MAX_CACHED_RECORDINGS: usize = 1000;
+const FRAME_WRITE_BATCH: usize = 64;
+const WAV_WRITE_BUFFER: usize = 256 * 1024;
 const FFMPEG_TIMEOUT_SECS: u64 = 600;
 const MAX_AUDIO_GAP_MS: i64 = 2000;
 
@@ -105,7 +112,15 @@ impl PersistManager {
 
     pub async fn status(&self) -> (Vec<Job>, Vec<Recording>) {
         let state = self.state.lock().await;
-        (state.jobs.clone(), state.recordings.clone())
+        (
+            state.jobs.clone(),
+            state
+                .recordings
+                .iter()
+                .take(MAX_STATUS_RECORDINGS)
+                .cloned()
+                .collect(),
+        )
     }
 
     /// Queues a persist job for the last `duration_secs` of the ring (or the whole ring).
@@ -215,31 +230,33 @@ impl PersistManager {
             .iter()
             .filter(|s| matches!(s.kind, SampleKind::Video { .. }))
             .collect();
-        let audios: Vec<&Sample> = samples
-            .iter()
-            .filter(|s| matches!(s.kind, SampleKind::Audio { .. }))
-            .collect();
         if videos.is_empty() {
             bail!("no video frames in the requested time window");
         }
         let video_start = videos[0].ts_ms;
         let video_end = videos[videos.len() - 1].ts_ms;
+        // Audio preceding the first video frame must not be prepended to the WAV, or the
+        // whole soundtrack is shifted relative to the video.
+        let audios: Vec<&Sample> = samples
+            .iter()
+            .filter(|s| matches!(s.kind, SampleKind::Audio { .. }) && s.ts_ms >= video_start)
+            .collect();
 
         let tmp = self.storage.dir.join(".tmp").join(job_id);
         tokio::fs::create_dir_all(&tmp).await?;
-        let cleanup = CleanupDir(tmp.clone());
+        let mut cleanup = CleanupDir(Some(tmp.clone()));
         let result = self
             .render(&tmp, &videos, &audios, video_start, video_end, job_id)
             .await;
         let (out_file, duration_ms, frames) = match result {
             Ok(v) => v,
             Err(e) => {
-                drop(cleanup);
+                cleanup.cleanup().await;
                 return Err(e);
             }
         };
         let size_bytes = tokio::fs::metadata(&out_file).await?.len();
-        drop(cleanup);
+        cleanup.cleanup().await;
         Ok((
             out_file
                 .file_name()
@@ -264,20 +281,29 @@ impl PersistManager {
         let frames_dir = tmp.join("frames");
         tokio::fs::create_dir_all(&frames_dir).await?;
         let mut entries: Vec<(String, f64)> = Vec::with_capacity(videos.len());
-        for (i, sample) in videos.iter().enumerate() {
-            // Paths in an ffconcat v1 playlist are relative to the playlist's directory.
-            let file_name = format!("frame_{i:06}.jpg");
-            let name = format!("frames/{file_name}");
-            let SampleKind::Video { jpeg } = &sample.kind else {
-                unreachable!()
-            };
-            tokio::fs::write(frames_dir.join(&file_name), jpeg).await?;
-            let next_ts = videos
-                .get(i + 1)
-                .map(|s| s.ts_ms)
-                .unwrap_or(video_end.saturating_add(66));
-            let delta_ms = next_ts.saturating_sub(sample.ts_ms).clamp(1, 5000);
-            entries.push((name, delta_ms as f64 / 1000.0));
+        // Write frame files in bounded concurrent batches to avoid one blocking-pool
+        // round-trip per frame on long exports.
+        for (batch_idx, batch) in videos.chunks(FRAME_WRITE_BATCH).enumerate() {
+            let base = batch_idx * FRAME_WRITE_BATCH;
+            let dir = &frames_dir;
+            let writes = batch.iter().enumerate().map(|(j, sample)| async move {
+                let i = base + j;
+                // Paths in an ffconcat v1 playlist are relative to the playlist's directory.
+                let file_name = format!("frame_{i:06}.jpg");
+                let SampleKind::Video { jpeg } = &sample.kind else {
+                    unreachable!()
+                };
+                tokio::fs::write(dir.join(&file_name), jpeg).await?;
+                Ok::<_, std::io::Error>((format!("frames/{file_name}"), i))
+            });
+            for (name, i) in try_join_all(writes).await? {
+                let next_ts = videos
+                    .get(i + 1)
+                    .map(|s| s.ts_ms)
+                    .unwrap_or(video_end.saturating_add(66));
+                let delta_ms = next_ts.saturating_sub(videos[i].ts_ms).clamp(1, 5000);
+                entries.push((name, delta_ms as f64 / 1000.0));
+            }
         }
         let concat_path = tmp.join("frames.ffconcat");
         tokio::fs::write(&concat_path, build_ffconcat(&entries)).await?;
@@ -285,12 +311,17 @@ impl PersistManager {
         let audio_wav = tmp.join("audio.wav");
         let mut has_audio = false;
         if !audios.is_empty() {
-            match build_audio_wav(audios, video_start, self.audio_rate, self.audio_channels) {
-                Ok(Some(wav)) => {
-                    tokio::fs::write(&audio_wav, wav).await?;
-                    has_audio = true;
-                }
-                Ok(None) => {}
+            match write_audio_wav(
+                &audio_wav,
+                audios,
+                video_start,
+                self.audio_rate,
+                self.audio_channels,
+            )
+            .await
+            {
+                Ok(true) => has_audio = true,
+                Ok(false) => {}
                 Err(e) => warn!(job = %job_id, "skipping audio due to decode error: {e}"),
             }
         }
@@ -376,18 +407,14 @@ impl PersistManager {
     }
 
     pub async fn refresh_recordings(&self) {
-        let mut recordings = Vec::new();
+        let mut files = Vec::new();
         if let Ok(mut dir) = tokio::fs::read_dir(&self.storage.dir).await {
             while let Ok(Some(entry)) = dir.next_entry().await {
                 let path = entry.path();
-                if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                     continue;
-                }
-                let name = match path.file_name().and_then(|n| n.to_str()) {
-                    Some(n) => n,
-                    None => continue,
                 };
-                if !name.ends_with(".json") {
+                if !name.ends_with(".json") || name.len() <= 5 {
                     continue;
                 }
                 let media_name = &name[..name.len() - 5];
@@ -397,23 +424,52 @@ impl PersistManager {
                 {
                     continue;
                 }
-                if let Ok(text) = tokio::fs::read_to_string(&path).await {
-                    if let Ok(mut rec) = serde_json::from_str::<Recording>(&text) {
-                        rec.name = media_name.to_string();
-                        recordings.push(rec);
-                    }
-                }
+                files.push((name.to_string(), path));
             }
+        }
+        // Sidecar filenames start with a YYYYMMDD-HHMMSS stamp, so reverse lexicographic
+        // order is newest-first; only parse metadata for the newest recordings.
+        files.sort_by(|a, b| b.0.cmp(&a.0));
+        files.truncate(MAX_CACHED_RECORDINGS);
+        let mut recordings = Vec::with_capacity(files.len());
+        for batch in files.chunks(64) {
+            let reads = batch.iter().map(|(name, path)| async move {
+                let Ok(text) = tokio::fs::read_to_string(path).await else {
+                    return None;
+                };
+                let Ok(mut rec) = serde_json::from_str::<Recording>(&text) else {
+                    return None;
+                };
+                rec.name = name[..name.len() - 5].to_string();
+                Some(rec)
+            });
+            recordings.extend(join_all(reads).await.into_iter().flatten());
         }
         recordings.sort_by_key(|a| std::cmp::Reverse(a.created_at_ms));
         self.state.lock().await.recordings = recordings;
     }
 }
 
-struct CleanupDir(PathBuf);
+struct CleanupDir(Option<PathBuf>);
+impl CleanupDir {
+    /// Removes the temporary directory off the async worker threads.
+    async fn cleanup(&mut self) {
+        if let Some(dir) = self.0.take() {
+            let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(dir)).await;
+        }
+    }
+}
 impl Drop for CleanupDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        if let Some(dir) = self.0.take() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn_blocking(move || {
+                    let _ = std::fs::remove_dir_all(dir);
+                });
+            } else {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
     }
 }
 
@@ -456,6 +512,81 @@ pub fn wav_header(data_len: u32, rate: u32, channels: u16) -> [u8; 44] {
     h
 }
 
+/// Decompressed PCM pieces in timeline order, with silence inserted for gaps > 40 ms.
+/// Yields at most one audio chunk or a 64 KiB silence piece at a time so exports do not
+/// have to hold the entire soundtrack in memory.
+struct PcmChunks<'a> {
+    audios: &'a [&'a Sample],
+    index: usize,
+    cursor: i64,
+    video_start: i64,
+    rate: u32,
+    frame_bytes: usize,
+    pending_pad: usize,
+    pending_chunk: Option<Vec<u8>>,
+}
+
+impl<'a> PcmChunks<'a> {
+    fn new(audios: &'a [&'a Sample], video_start: i64, rate: u32, channels: u16) -> Self {
+        Self {
+            audios,
+            index: 0,
+            cursor: video_start,
+            video_start,
+            rate,
+            frame_bytes: channels as usize * 2,
+            pending_pad: 0,
+            pending_chunk: None,
+        }
+    }
+}
+
+impl Iterator for PcmChunks<'_> {
+    type Item = Result<Vec<u8>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        const SILENCE_PIECE: usize = 64 * 1024;
+        loop {
+            if self.pending_pad > 0 {
+                let n = self.pending_pad.min(SILENCE_PIECE);
+                self.pending_pad -= n;
+                return Some(Ok(vec![0u8; n]));
+            }
+            if let Some(chunk) = self.pending_chunk.take() {
+                return Some(Ok(chunk));
+            }
+            let sample = *self.audios.get(self.index)?;
+            self.index += 1;
+            let SampleKind::Audio { data, compressed } = &sample.kind else {
+                continue;
+            };
+            // Chunks starting before the first video frame are dropped rather than
+            // prepended, which would desynchronize audio from video.
+            if sample.ts_ms < self.video_start {
+                continue;
+            }
+            let chunk = match unpack_audio(data, *compressed) {
+                Ok(c) => c,
+                Err(e) => return Some(Err(e)),
+            };
+            if chunk.is_empty() || chunk.len() % self.frame_bytes != 0 {
+                continue;
+            }
+            let gap = sample.ts_ms.saturating_sub(self.cursor);
+            let chunk_ms = ((chunk.len() / self.frame_bytes) as u64 * 1000) / self.rate as u64;
+            self.cursor = sample.ts_ms.max(self.cursor) + chunk_ms as i64;
+            if gap > 40 {
+                let pad_samples =
+                    ((gap.min(MAX_AUDIO_GAP_MS) as u64 * self.rate as u64) / 1000) as usize;
+                self.pending_pad = pad_samples * self.frame_bytes;
+                self.pending_chunk = Some(chunk);
+                continue;
+            }
+            return Some(Ok(chunk));
+        }
+    }
+}
+
 /// Assembles a WAV file from timestamped audio chunks, padding short gaps with silence.
 pub fn build_audio_wav(
     audios: &[&Sample],
@@ -463,33 +594,49 @@ pub fn build_audio_wav(
     rate: u32,
     channels: u16,
 ) -> Result<Option<Vec<u8>>> {
-    let frame_bytes = channels as usize * 2;
     let mut pcm = Vec::new();
-    let mut cursor = video_start;
-    for sample in audios {
-        let SampleKind::Audio { data, compressed } = &sample.kind else {
-            continue;
-        };
-        let chunk = unpack_audio(data, *compressed)?;
-        if chunk.len() % frame_bytes != 0 {
-            continue;
-        }
-        let gap = sample.ts_ms.saturating_sub(cursor);
-        if gap > 40 {
-            let pad_samples = ((gap.min(MAX_AUDIO_GAP_MS) as u64 * rate as u64) / 1000) as usize;
-            pcm.resize(pcm.len() + pad_samples * frame_bytes, 0);
-        }
-        pcm.extend_from_slice(&chunk);
-        let chunk_ms = ((chunk.len() / frame_bytes) as u64 * 1000) / rate as u64;
-        cursor = sample.ts_ms.max(cursor) + chunk_ms as i64;
+    for piece in PcmChunks::new(audios, video_start, rate, channels) {
+        pcm.extend_from_slice(&piece?);
     }
     if pcm.is_empty() {
         return Ok(None);
     }
+    let data_len = u32::try_from(pcm.len()).context("WAV PCM data exceeds 4 GiB")?;
     let mut wav = Vec::with_capacity(44 + pcm.len());
-    wav.extend_from_slice(&wav_header(pcm.len() as u32, rate, channels));
+    wav.extend_from_slice(&wav_header(data_len, rate, channels));
     wav.extend_from_slice(&pcm);
     Ok(Some(wav))
+}
+
+/// Streams a WAV file to disk with a placeholder header patched once the final PCM
+/// length is known. Returns `false` when there is no usable audio.
+pub async fn write_audio_wav(
+    path: &Path,
+    audios: &[&Sample],
+    video_start: i64,
+    rate: u32,
+    channels: u16,
+) -> Result<bool> {
+    let file = tokio::fs::File::create(path).await?;
+    let mut out = BufWriter::with_capacity(WAV_WRITE_BUFFER, file);
+    out.write_all(&wav_header(0, rate, channels)).await?;
+    let mut total = 0u64;
+    for piece in PcmChunks::new(audios, video_start, rate, channels) {
+        let piece = piece?;
+        out.write_all(&piece).await?;
+        total += piece.len() as u64;
+    }
+    if total == 0 {
+        drop(out);
+        let _ = tokio::fs::remove_file(path).await;
+        return Ok(false);
+    }
+    let data_len = u32::try_from(total).context("WAV PCM data exceeds 4 GiB")?;
+    out.flush().await?;
+    out.seek(SeekFrom::Start(0)).await?;
+    out.write_all(&wav_header(data_len, rate, channels)).await?;
+    out.flush().await?;
+    Ok(true)
 }
 
 /// Safe filename component (no path separators, no leading dot, no traversal).
@@ -676,6 +823,65 @@ mod tests {
         assert_eq!(wav.len(), 44 + 640 + 1920 + 640);
         assert_eq!(&wav[44..46], &[0x42, 0x42]);
         assert_eq!(&wav[44 + 640..44 + 640 + 1920], &[0u8; 1920]);
+    }
+
+    #[test]
+    fn audio_wav_ignores_chunks_preceding_video_start() {
+        let pcm = vec![0x42u8; 640]; // 20 ms @16 kHz mono
+        let samples = [
+            Sample {
+                ts_ms: 980,
+                kind: SampleKind::Audio {
+                    data: bytes::Bytes::from(pcm.clone()),
+                    compressed: false,
+                },
+            },
+            Sample {
+                ts_ms: 1000,
+                kind: SampleKind::Audio {
+                    data: bytes::Bytes::from(pcm.clone()),
+                    compressed: false,
+                },
+            },
+        ];
+        let refs: Vec<&Sample> = samples.iter().collect();
+        let wav = build_audio_wav(&refs, 1000, 16_000, 1).unwrap().unwrap();
+        assert_eq!(wav.len(), 44 + 640);
+    }
+
+    #[tokio::test]
+    async fn write_audio_wav_streams_to_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audio.wav");
+        let pcm = vec![0x42u8; 640];
+        let samples = [Sample {
+            ts_ms: 1000,
+            kind: SampleKind::Audio {
+                data: bytes::Bytes::from(pcm.clone()),
+                compressed: false,
+            },
+        }];
+        let refs: Vec<&Sample> = samples.iter().collect();
+        assert!(
+            write_audio_wav(&path, &refs, 1000, 16_000, 1)
+                .await
+                .unwrap()
+        );
+        let wav = tokio::fs::read(&path).await.unwrap();
+        assert_eq!(wav.len(), 44 + pcm.len());
+        assert_eq!(
+            build_audio_wav(&refs, 1000, 16_000, 1).unwrap().unwrap(),
+            wav
+        );
+
+        let empty: Vec<&Sample> = Vec::new();
+        let empty_path = dir.path().join("empty.wav");
+        assert!(
+            !write_audio_wav(&empty_path, &empty, 1000, 16_000, 1)
+                .await
+                .unwrap()
+        );
+        assert!(!empty_path.exists());
     }
 
     #[test]

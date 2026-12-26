@@ -121,7 +121,7 @@ pub fn start(
     };
 
     let target_interval = if cfg.fps > 0 {
-        Duration::from_millis(1000 / cfg.fps as u64)
+        Duration::from_micros(1_000_000 / cfg.fps as u64)
     } else {
         Duration::ZERO
     };
@@ -144,7 +144,12 @@ pub fn start(
                 match CaptureStream::next(&mut stream) {
                     Ok((buf, meta)) => {
                         let used = (meta.bytesused as usize).min(buf.len());
-                        let ts_ms = now_ms();
+                        // Throttle to configured fps before decoding/encoding, so discarded
+                        // buffers don't burn CPU (especially for software YUV->JPEG conversion).
+                        // Still dequeue every buffer to keep the driver queue healthy.
+                        if !target_interval.is_zero() && last_sent.elapsed() < target_interval {
+                            continue;
+                        }
                         let frames =
                             extract_jpeg_frames(&buf[..used], is_mjpeg, &format, jpeg_quality);
                         if frames.is_empty() {
@@ -156,10 +161,8 @@ pub fn start(
                             }
                             continue;
                         }
-                        // Throttle to configured fps; still dequeue to keep the driver queue healthy.
-                        if !target_interval.is_zero() && last_sent.elapsed() < target_interval {
-                            continue;
-                        }
+                        // Timestamp after (potentially slow) software JPEG encoding.
+                        let ts_ms = now_ms();
                         last_sent = Instant::now();
                         for jpeg in frames {
                             let size = jpeg.len();
@@ -208,7 +211,7 @@ fn negotiate_format(dev: &Device, cfg: &CaptureConfig) -> Result<(Format, &'stat
     };
 
     let mut candidates: Vec<String> = vec![cfg.preferred_format.to_ascii_uppercase()];
-    for c in ["MJPG", "YUYV", "NV12", "RGB3"] {
+    for c in ["MJPG", "YUYV", "NV12", "YU12", "RGB3"] {
         let c = c.to_string();
         if !candidates.contains(&c) {
             candidates.push(c);
@@ -275,6 +278,12 @@ fn extract_jpeg_frames(data: &[u8], is_mjpeg: bool, format: &Format, quality: u8
             format.height as usize,
             format.stride as usize,
         ),
+        b"YU12" | b"I420" => yu12_to_rgb(
+            data,
+            format.width as usize,
+            format.height as usize,
+            format.stride as usize,
+        ),
         b"RGB3" => {
             let stride = (format.stride as usize).max(format.width as usize * 3);
             let w = format.width as usize;
@@ -308,28 +317,57 @@ fn extract_jpeg_frames(data: &[u8], is_mjpeg: bool, format: &Format, quality: u8
     }
 }
 
+/// Splits concatenated JPEG images by walking their marker segments rather than
+/// searching for raw `FF D9` bytes, which also occur inside EXIF thumbnails/comments.
 fn split_mjpeg(data: &[u8]) -> Vec<Bytes> {
     let mut frames = Vec::new();
     let mut i = 0;
     while i + 1 < data.len() {
-        if data[i] == 0xFF && data[i + 1] == 0xD8 {
-            let start = i;
-            let mut j = i + 2;
-            let mut found = false;
-            while j + 1 < data.len() {
-                if data[j] == 0xFF && data[j + 1] == 0xD9 {
-                    frames.push(Bytes::copy_from_slice(&data[start..j + 2]));
-                    i = j + 2;
-                    found = true;
-                    break;
-                }
-                j += 1;
+        if data[i] != 0xFF || data[i + 1] != 0xD8 {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let mut pos = i + 2;
+        let mut complete = false;
+        while pos < data.len() {
+            if data[pos] != 0xFF {
+                pos += 1;
+                continue;
             }
-            if !found {
+            // Skip 0xFF fill bytes before the marker code.
+            while pos < data.len() && data[pos] == 0xFF {
+                pos += 1;
+            }
+            if pos >= data.len() {
                 break;
             }
-        } else {
-            i += 1;
+            let marker = data[pos];
+            pos += 1;
+            match marker {
+                0x00 => continue,                      // byte-stuffed 0xFF in entropy data
+                0x01 | 0xD0..=0xD7 | 0xD8 => continue, // standalone markers
+                0xD9 => {
+                    frames.push(Bytes::copy_from_slice(&data[start..pos]));
+                    i = pos;
+                    complete = true;
+                    break;
+                }
+                _ => {
+                    // All other markers carry a 2-byte length (including these 2 bytes).
+                    if pos + 2 > data.len() {
+                        break;
+                    }
+                    let len = u16::from_be_bytes([data[pos], data[pos + 1]]) as usize;
+                    if len < 2 || pos + len > data.len() {
+                        break;
+                    }
+                    pos += len;
+                }
+            }
+        }
+        if !complete {
+            break;
         }
     }
     frames
@@ -373,6 +411,32 @@ fn yuyv_to_rgb(data: &[u8], width: usize, height: usize, stride: usize) -> Optio
     Some(rgb)
 }
 
+fn yu12_to_rgb(data: &[u8], width: usize, height: usize, stride: usize) -> Option<Vec<u8>> {
+    let stride = stride.max(width);
+    let uv_stride = stride.div_ceil(2);
+    let y_size = stride * height;
+    let uv_size = uv_stride * height.div_ceil(2);
+    if data.len() < y_size + 2 * uv_size {
+        return None;
+    }
+    let (u_plane, v_plane) = data[y_size..].split_at(uv_size);
+    let mut rgb = vec![0u8; width * height * 3];
+    for y in 0..height {
+        let y_row = &data[y * stride..y * stride + stride];
+        let uv_row = (y / 2) * uv_stride;
+        for x in 0..width {
+            let yy = y_row[x] as i32 - 16;
+            let u = u_plane[uv_row + x / 2] as i32 - 128;
+            let v = v_plane[uv_row + x / 2] as i32 - 128;
+            let o = (y * width + x) * 3;
+            rgb[o] = clamp((298 * yy + 409 * v + 128) >> 8);
+            rgb[o + 1] = clamp((298 * yy - 100 * u - 208 * v + 128) >> 8);
+            rgb[o + 2] = clamp((298 * yy + 516 * u + 128) >> 8);
+        }
+    }
+    Some(rgb)
+}
+
 fn nv12_to_rgb(data: &[u8], width: usize, height: usize, stride: usize) -> Option<Vec<u8>> {
     let stride = stride.max(width);
     let y_size = stride * height;
@@ -411,6 +475,41 @@ mod tests {
         assert_eq!(frames.len(), 2);
         assert_eq!(&frames[0][..], &[0xFF, 0xD8, 0x12, 0x34, 0xFF, 0xD9]);
         assert_eq!(&frames[1][..], &[0xFF, 0xD8, 0x56, 0xFF, 0xD9]);
+    }
+
+    #[test]
+    fn splits_mjpeg_with_embedded_soi_eoi_in_app_segment() {
+        // APP1 segment whose payload contains a thumbnail SOI/EOI pair plus a stuffed FF 00.
+        let app_payload: Vec<u8> = vec![
+            b'E', b'x', b'i', b'f', 0xFF, 0xD8, 0xAA, 0xFF, 0xD9, 0xFF, 0x00,
+        ];
+        let mut frame = vec![0xFF, 0xD8, 0xFF, 0xE1];
+        frame.extend_from_slice(&((app_payload.len() + 2) as u16).to_be_bytes());
+        frame.extend_from_slice(&app_payload);
+        frame.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00]);
+        frame.extend_from_slice(&[0x12, 0xFF, 0x00, 0x34]);
+        frame.extend_from_slice(&[0xFF, 0xD9]);
+
+        let mut data = vec![0x00, 0x11];
+        data.extend_from_slice(&frame);
+        data.extend_from_slice(&frame);
+        let frames = split_mjpeg(&data);
+        assert_eq!(frames.len(), 2);
+        assert_eq!(&frames[0][..], &frame[..]);
+        assert_eq!(&frames[1][..], &frame[..]);
+    }
+
+    #[test]
+    fn encodes_yu12_to_jpeg() {
+        let (w, h) = (4, 4);
+        let mut data = vec![180u8; w * h]; // Y plane
+        data.extend_from_slice(&vec![128u8; (w / 2) * (h / 2)]); // U
+        data.extend_from_slice(&vec![128u8; (w / 2) * (h / 2)]); // V
+        let fmt = Format::new(w as u32, h as u32, FourCC::new(b"YU12"));
+        let frames = extract_jpeg_frames(&data, false, &fmt, 75);
+        assert_eq!(frames.len(), 1);
+        assert!(frames[0].starts_with(&[0xFF, 0xD8]));
+        assert!(frames[0].ends_with(&[0xFF, 0xD9]));
     }
 
     #[test]

@@ -36,7 +36,7 @@ username = "admin"
 password_hash = "pbkdf2-sha256$310000$REPLACE_WITH_BASE64_SALT$REPLACE_WITH_BASE64_HASH"
 # Optional base64-encoded >=32-byte signing secret; random per process if omitted
 # (omitting invalidates sessions on restart, which is often desirable).
-# session_secret = ""
+# session_secret = "<base64 encoding of >=32 random bytes>"
 session_ttl_secs = 3600
 
 [storage]
