@@ -301,6 +301,7 @@ async fn https_ui_authentication_and_csrf() {
     cfg.web.tls_cert = cert.clone();
     cfg.web.tls_key = key;
     cfg.storage.dir = dir.path().join("recordings");
+    cfg.storage.retention_secs = Some(3600);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     drop(listener);
@@ -450,6 +451,8 @@ async fn https_ui_authentication_and_csrf() {
         .and_then(|s| s.split('"').next())
         .unwrap();
     assert!(!csrf.is_empty());
+    assert!(html.contains("id=\"retention-seconds\""));
+    assert!(html.contains("(seconds, 0 = never)"));
 
     // Status endpoint requires auth.
     let (status, _, _) = https_request(
@@ -475,6 +478,8 @@ async fn https_ui_authentication_and_csrf() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert!(String::from_utf8_lossy(&body).contains("\"ring\""));
+    // Retention shown in the GUI defaults to the configured TOML value.
+    assert!(String::from_utf8_lossy(&body).contains("\"retention_secs\":3600"));
 
     // Mutating requests no longer require CSRF token or same-origin check.
     // All authenticated requests are accepted.

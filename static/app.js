@@ -7,7 +7,7 @@ for (const id of ["ring-seconds", "ring-mib"]) {
   $(id).addEventListener("input", () => { ringInputsDirty = true; });
 }
 let retentionInputsDirty = false;
-$("retention-days").addEventListener("input", () => { retentionInputsDirty = true; });
+$("retention-seconds").addEventListener("input", () => { retentionInputsDirty = true; });
 
 function setStatus(el, text, kind) {
   el.textContent = text;
@@ -42,6 +42,14 @@ function fmtSeconds(ms) {
 
 function fmtTime(ms) {
   return new Date(ms).toLocaleTimeString([], { hour12: false });
+}
+
+function fmtRetention(secs) {
+  if (!secs) return "no expiry";
+  if (secs % 86400 === 0) return `keep ${secs / 86400}d`;
+  if (secs % 3600 === 0) return `keep ${secs / 3600}h`;
+  if (secs % 60 === 0) return `keep ${secs / 60}m`;
+  return `keep ${secs}s`;
 }
 
 function el(tag, className, text) {
@@ -153,15 +161,15 @@ $("retention-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   const btn = $("retention-btn");
   btn.disabled = true;
-  const days = Number($("retention-days").value);
+  const secs = Number($("retention-seconds").value);
   try {
     const res = await api("/api/retention", {
       method: "POST",
-      body: JSON.stringify({ retention_secs: Math.round(days * 86400) }),
+      body: JSON.stringify({ retention_secs: secs }),
     });
     const body = await res.json();
     setStatus($("retention-msg"), res.ok
-      ? (days > 0 ? `Auto-delete after ${days} days · ${body.pruned} expired removed` : "Expiration disabled")
+      ? (secs > 0 ? `Auto-delete after ${secs}s · ${body.pruned} expired removed` : "Expiration disabled")
       : (body.error || "Rejected"), res.ok ? "ok" : "err");
     if (res.ok) retentionInputsDirty = false;
     refresh();
@@ -211,9 +219,8 @@ async function refresh() {
       $("ring-seconds").value = String(Math.round(ring.max_duration_ms / 1000));
       $("ring-mib").value = String(Math.round(ring.max_bytes / 1048576));
     }
-    const retentionDays = Math.round(data.retention_secs / 86400);
-    $("retention-pill").textContent = data.retention_secs ? `keep ${retentionDays}d` : "no expiry";
-    if (!retentionInputsDirty) $("retention-days").value = String(retentionDays);
+    $("retention-pill").textContent = fmtRetention(data.retention_secs);
+    if (!retentionInputsDirty) $("retention-seconds").value = String(data.retention_secs);
     renderJobs(data.jobs);
     renderRecordings(data.recordings);
   } catch (e) {

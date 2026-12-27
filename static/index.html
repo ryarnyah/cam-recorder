@@ -135,8 +135,8 @@
         <ul class="list" id="rec-list"><li class="empty">No recordings yet</li></ul>
         <form id="retention-form" class="form-row retention-row">
           <div class="field grow">
-            <label for="retention-days">Auto-delete recordings after (days, 0 = never)</label>
-            <input id="retention-days" type="number" min="0" max="3650" step="1" required>
+            <label for="retention-seconds">Auto-delete recordings after (seconds, 0 = never)</label>
+            <input id="retention-seconds" type="number" min="0" max="315360000" step="1" required>
           </div>
           <button class="btn" type="submit" id="retention-btn">Apply retention</button>
         </form>
