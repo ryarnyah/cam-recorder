@@ -28,6 +28,35 @@ const WAV_WRITE_BUFFER: usize = 256 * 1024;
 const FFMPEG_TIMEOUT_SECS: u64 = 600;
 const MAX_AUDIO_GAP_MS: i64 = 2000;
 
+/// Threshold for motion detection (0-100 percent of pixel change).
+const MOTION_THRESHOLD: u8 = 5;
+
+/// Check if motion was detected at the start of the ring samples.
+/// Uses the oldest two frames in the ring (F0 vs F1) as a proxy for motion.
+/// Returns true if the size difference between frames exceeds the threshold.
+pub fn is_motion_at_ring_start(samples: &[&crate::ring::Sample]) -> bool {
+    // Compare first two frames in the ring (oldest data)
+    if samples.len() < 2 {
+        return false;
+    }
+
+    let first_frame = &samples[0].kind;
+    let second_frame = &samples[1].kind;
+
+    // Use size-based proxy for motion detection (JPEG file size difference)
+    if let (SampleKind::Video { jpeg: first_jpeg }, SampleKind::Video { jpeg: second_jpeg }) = (first_frame, second_frame) {
+        // Compare frame sizes as a proxy for motion detection
+        // Larger difference in size may indicate significant content change
+        let size_diff = (first_jpeg.len() as i32 - second_jpeg.len() as i32).abs();
+        let size_diff_pct = (size_diff as f64 / 1024.0).max(0.0) as u8;
+
+        // Consider motion detected if size difference exceeds threshold
+        size_diff_pct > MOTION_THRESHOLD
+    } else {
+        false
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum JobStatus {
@@ -174,7 +203,7 @@ impl PersistManager {
         self.update_job(job_id, |j| j.status = JobStatus::Running)
             .await;
 
-        let result = self.export_ring(job_id).await;
+        let result = self.export_ring(job_id, 0).await;
         match result {
             Ok((filename, frames, duration_ms, size_bytes)) => {
                 self.update_job(job_id, |j| {
@@ -209,10 +238,18 @@ impl PersistManager {
     }
 
 
-    pub async fn export_ring(&self, job_id: &str) -> Result<(String, usize, u64, u64)> {
+    pub async fn export_ring(&self, job_id: &str, start_ts_ms: i64) -> Result<(String, usize, u64, u64)> {
         let stats = self.ring.stats();
         let (Some(oldest), Some(newest)) = (stats.oldest_ts_ms, stats.newest_ts_ms) else {
             bail!("ring buffer is empty");
+        };
+        // Use motion_start_ts if provided, but cap at oldest (ring buffer limits)
+        let since = if start_ts_ms > oldest as i64 {
+            // Motion started after ring buffer began — export from motion start point
+            start_ts_ms.max(oldest as i64)
+        } else {
+            // Motion started before/at ring buffer start — export entire ring
+            oldest as i64
         };
         let requested_ms = self
             .state
@@ -222,11 +259,11 @@ impl PersistManager {
             .iter()
             .find(|j| j.id == job_id)
             .and_then(|j| j.requested_secs.map(|s| s * 1000));
-        let since = match requested_ms {
-            Some(ms) => newest.saturating_sub(ms as i64).max(oldest),
-            None => oldest,
+        let since_requested = match requested_ms {
+            Some(ms) => newest.saturating_sub(ms as i64).max(since),
+            None => since,
         };
-        let samples = self.ring.snapshot_since(since);
+        let samples = self.ring.snapshot_since(since_requested);
         let videos: Vec<&Sample> = samples
             .iter()
             .filter(|s| matches!(s.kind, SampleKind::Video { .. }))

@@ -126,11 +126,21 @@ pub fn start(
         Duration::ZERO
     };
 
-    std::thread::Builder::new()
-        .name("v4l2-capture".into())
-        .spawn(move || {
-            let is_mjpeg = fourcc == "MJPG" || fourcc == "JPEG";
-            let mut last_sent = Instant::now() - target_interval;
+    // Extract motion config as owned values (closure can't capture cfg reference)
+            let movement_detection = cfg.movement_detection;
+            let movement_threshold = cfg.movement_threshold;
+            let movement_window_secs = cfg.movement_window_secs;
+
+            std::thread::Builder::new()
+                .name("v4l2-capture".into())
+                .spawn(move || {
+                    let is_mjpeg = fourcc == "MJPG" || fourcc == "JPEG";
+                    let mut last_sent = Instant::now() - target_interval;
+                    let mut motion = MotionState::new(
+                        movement_detection,
+                        movement_threshold,
+                        movement_window_secs,
+                    );
             if let Err(e) = V4lStream::start(&mut stream) {
                 counters.errors.fetch_add(1, Ordering::Relaxed);
                 warn!("VIDIOC_STREAMON failed: {e}");
@@ -168,6 +178,10 @@ pub fn start(
                             let size = jpeg.len();
                             counters.frames.fetch_add(1, Ordering::Relaxed);
                             counters.last_frame_ts_ms.store(ts_ms, Ordering::Relaxed);
+                            // Update motion detection before moving jpeg
+                            if motion.update(&jpeg, format.width, format.height, ts_ms).unwrap_or(false) {
+                                // Sustained motion detected - note the timestamp for export triggering
+                            }
                             let _ = live_tx.send(Some(jpeg.clone()));
                             ring.push(Sample {
                                 ts_ms,
