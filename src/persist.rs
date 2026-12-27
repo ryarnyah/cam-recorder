@@ -208,7 +208,8 @@ impl PersistManager {
         }
     }
 
-    async fn export_ring(&self, job_id: &str) -> Result<(String, usize, u64, u64)> {
+
+    pub async fn export_ring(&self, job_id: &str) -> Result<(String, usize, u64, u64)> {
         let stats = self.ring.stats();
         let (Some(oldest), Some(newest)) = (stats.oldest_ts_ms, stats.newest_ts_ms) else {
             bail!("ring buffer is empty");

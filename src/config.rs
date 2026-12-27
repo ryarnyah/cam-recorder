@@ -39,6 +39,15 @@ pub struct CaptureConfig {
     pub audio_channels: u16,
     /// Audio chunk duration in milliseconds.
     pub audio_chunk_ms: u64,
+    /// Movement detection enabled.
+    /// When enabled, motion triggers automatic export after N seconds.
+    pub movement_detection: bool,
+    /// Movement detection threshold (0-100 percent).
+    /// How much frame change triggers motion detection.
+    pub movement_threshold: u8,
+    /// Movement detection window (seconds).
+    /// How long of sustained motion before export triggers.
+    pub movement_window_secs: u64,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -104,6 +113,9 @@ impl Default for CaptureConfig {
             audio_rate: 16_000,
             audio_channels: 1,
             audio_chunk_ms: 40,
+            movement_detection: false,
+            movement_threshold: 5,
+            movement_window_secs: 5,
         }
     }
 }

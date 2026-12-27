@@ -461,7 +461,106 @@ fn nv12_to_rgb(data: &[u8], width: usize, height: usize, stride: usize) -> Optio
     Some(rgb)
 }
 
-#[cfg(test)]
+
+/// State tracking for motion detection across frames.
+#[derive(Debug)]
+pub struct MotionState {
+    /// Previous JPEG frame for comparison (None if not yet initialized).
+    prev_frame: Option<Bytes>,
+    /// Timestamp when motion was first detected (None if not yet detecting).
+    motion_start_ts: Option<i64>,
+    /// Movement detection enabled flag from config.
+    enabled: bool,
+    /// Motion detection threshold (0-100 percent).
+    threshold: u8,
+    /// Motion window duration in seconds - how long motion must be sustained.
+    window_secs: u64,
+}
+
+impl MotionState {
+    /// Create new motion state.
+    pub fn new(enabled: bool, threshold: u8, window_secs: u64) -> Self {
+        Self {
+            prev_frame: None,
+            motion_start_ts: None,
+            enabled,
+            threshold,
+            window_secs,
+        }
+    }
+
+    /// Calculate motion between the previous and current frame.
+    /// Returns `Some(true)` if motion has been sustained for at least `window_secs`,
+    /// triggering export. Returns `None` otherwise.
+    pub fn update(&mut self, curr_frame: &[u8], width: u32, height: u32, ts_ms: i64) -> Option<bool> {
+        if !self.enabled {
+            self.prev_frame = Some(curr_frame.to_vec().into());
+            return None;
+        }
+
+        // Initialize previous frame on first call
+        if self.prev_frame.is_none() {
+            self.prev_frame = Some(curr_frame.to_vec().into());
+            self.motion_start_ts = None;
+            return None;
+        }
+
+        let percent = calculate_motion(
+            self.prev_frame.as_ref().unwrap(),
+            curr_frame,
+            width,
+            height,
+            self.threshold,
+        );
+
+        if percent > 0 {
+            // Motion detected
+            if self.motion_start_ts.is_none() {
+                self.motion_start_ts = Some(ts_ms);
+            }
+
+            // Check if motion has been sustained for the required window
+            if let Some(start_ts) = self.motion_start_ts {
+                let elapsed_ms = ts_ms.saturating_sub(start_ts);
+                let elapsed_secs = (elapsed_ms as f64 / 1000.0).ceil() as u64;
+                if elapsed_secs >= self.window_secs {
+                    // Sustained motion detected - trigger export
+                    self.motion_start_ts = None; // Reset for next detection
+                    self.prev_frame = Some(curr_frame.to_vec().into());
+                    return Some(true); // Export should trigger
+                }
+            }
+        } else {
+            // No motion - reset tracking
+            self.prev_frame = Some(curr_frame.to_vec().into());
+            self.motion_start_ts = None;
+        }
+
+        self.prev_frame = Some(curr_frame.to_vec().into());
+        None // No export trigger yet
+    }
+}
+
+/// Calculate motion between two JPEG frames.
+/// Returns the percentage of changed pixels (0-100).
+pub fn calculate_motion(prev_frame: &[u8], curr_frame: &[u8], width: u32, height: u32, threshold: u8) -> u8 {
+    let pixels = width as u32 * height as u32;
+    if pixels == 0 || prev_frame.len() != curr_frame.len() {
+        return 0;
+    }
+    let mut changed = 0u32;
+    for i in 0..prev_frame.len() {
+        if prev_frame[i] != curr_frame[i] {
+            changed += 1;
+        }
+    }
+    let percent = (changed as u32 * 100) / (pixels * 3); // 3 bytes per RGB pixel
+    if percent > threshold as u32 {
+        percent as u8
+    } else {
+        0
+    }
+}#[cfg(test)]
 mod tests {
     use super::*;
 
