@@ -2,14 +2,14 @@
 name = "cam-recorder"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.101"
 description = "Linux V4L2 audio/video capture daemon with a compressed ring buffer and a secured web UI"
 license = "MIT"
 
 [dependencies]
 anyhow = "1"
 axum = { version = "0.8", default-features = false, features = ["http1", "form", "json", "query", "tokio", "tracing"] }
-base64 = "0.22"
+base64 = "0.23.1"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
 futures-util = "0.3"
@@ -18,25 +18,26 @@ http = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio", "server", "http1"] }
-image = { version = "0.25", default-features = false, features = ["jpeg"] }
+image = { version = "0.25.10", default-features = false, features = ["jpeg"] }
 libc = "0.2"
-libloading = "0.9"
+libloading = "0.9.1"
 pbkdf2 = { version = "0.13", default-features = false, features = ["hmac"] }
-rand = "0.9"
+rand = "0.10"
+rand_core = "0.10"
 rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12", "logging"] }
 rustls-pemfile = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sha2 = "0.11"
+sha2 = "0.11.3"
 subtle = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "fs", "io-util", "process", "time", "sync"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
-toml = "0.8"
+toml = "1.2.3"
 tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.7", features = ["fs"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-uuid = { version = "1", features = ["v4"] }
+uuid = { version = "1.30.0", features = ["v4"] }
 v4l = "0.14"
 zstd = "0.14"
 

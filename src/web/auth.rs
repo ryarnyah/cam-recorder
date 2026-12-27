@@ -11,7 +11,7 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use hmac_sha256::HMAC;
 use http::HeaderMap;
 use pbkdf2::pbkdf2_hmac;
-use rand::RngCore;
+use rand_core::Rng;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
