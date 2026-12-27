@@ -105,6 +105,9 @@ pub struct StorageConfig {
     pub audio_encoder: String,
     /// Path to the ffmpeg binary.
     pub ffmpeg: PathBuf,
+    /// Automatically delete persisted recordings older than this many seconds.
+    /// None or 0 keeps recordings forever.
+    pub retention_secs: Option<u64>,
 }
 
 impl Default for CaptureConfig {
@@ -164,6 +167,7 @@ impl Default for StorageConfig {
             video_encoder: "libx264".to_string(),
             audio_encoder: "aac".to_string(),
             ffmpeg: PathBuf::from("ffmpeg"),
+            retention_secs: None,
         }
     }
 }
@@ -300,6 +304,16 @@ impl Config {
         }
         if self.storage.container == "mp4" && self.storage.audio_encoder == "libopus" {
             bail!("mp4 does not support 'libopus'; use 'aac'");
+        }
+        if self
+            .storage
+            .retention_secs
+            .is_some_and(|s| s > crate::persist::MAX_RETENTION_SECS)
+        {
+            bail!(
+                "storage.retention_secs must be 0..={} (0 disables expiration)",
+                crate::persist::MAX_RETENTION_SECS
+            );
         }
         Ok(())
     }

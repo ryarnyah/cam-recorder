@@ -52,3 +52,6 @@ container = "mp4"                # mp4 | mkv | webm
 video_encoder = "libx264"        # libx264 (mp4/mkv) | copy | libvpx / libvpx-vp9 (webm)
 audio_encoder = "aac"            # aac (mp4/mkv) | libopus (webm/mkv) | none
 ffmpeg = "ffmpeg"
+# Automatically delete persisted recordings older than this many seconds (604800 = 7 days).
+# Unset or 0 keeps recordings forever; can also be changed live from the web UI.
+# retention_secs = 604800

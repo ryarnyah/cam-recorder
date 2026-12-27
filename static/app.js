@@ -6,6 +6,8 @@ let ringInputsDirty = false;
 for (const id of ["ring-seconds", "ring-mib"]) {
   $(id).addEventListener("input", () => { ringInputsDirty = true; });
 }
+let retentionInputsDirty = false;
+$("retention-days").addEventListener("input", () => { retentionInputsDirty = true; });
 
 function setStatus(el, text, kind) {
   el.textContent = text;
@@ -125,6 +127,51 @@ async function deleteRecording(name) {
   else refresh();
 }
 
+async function deleteAllRecordings() {
+  const count = Number($("rec-count").textContent) || 0;
+  if (!count) return;
+  if (!window.confirm("Delete all " + count + " recording" + (count === 1 ? "" : "s") + "? This cannot be undone.")) return;
+  const btn = $("delete-all-btn");
+  btn.disabled = true;
+  try {
+    const res = await api("/api/recordings", { method: "DELETE" });
+    const body = await res.json();
+    setStatus($("retention-msg"),
+      res.ok ? `Deleted ${body.deleted} recording(s)` : (body.error || "Delete failed"),
+      res.ok ? "ok" : "err");
+    if (res.ok) refresh();
+  } catch (err) {
+    setStatus($("retention-msg"), String(err), "err");
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+$("delete-all-btn").addEventListener("click", deleteAllRecordings);
+
+$("retention-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const btn = $("retention-btn");
+  btn.disabled = true;
+  const days = Number($("retention-days").value);
+  try {
+    const res = await api("/api/retention", {
+      method: "POST",
+      body: JSON.stringify({ retention_secs: Math.round(days * 86400) }),
+    });
+    const body = await res.json();
+    setStatus($("retention-msg"), res.ok
+      ? (days > 0 ? `Auto-delete after ${days} days · ${body.pruned} expired removed` : "Expiration disabled")
+      : (body.error || "Rejected"), res.ok ? "ok" : "err");
+    if (res.ok) retentionInputsDirty = false;
+    refresh();
+  } catch (err) {
+    setStatus($("retention-msg"), String(err), "err");
+  } finally {
+    btn.disabled = false;
+  }
+});
+
 async function refresh() {
   try {
     const res = await api("/api/status");
@@ -164,6 +211,9 @@ async function refresh() {
       $("ring-seconds").value = String(Math.round(ring.max_duration_ms / 1000));
       $("ring-mib").value = String(Math.round(ring.max_bytes / 1048576));
     }
+    const retentionDays = Math.round(data.retention_secs / 86400);
+    $("retention-pill").textContent = data.retention_secs ? `keep ${retentionDays}d` : "no expiry";
+    if (!retentionInputsDirty) $("retention-days").value = String(retentionDays);
     renderJobs(data.jobs);
     renderRecordings(data.recordings);
   } catch (e) {

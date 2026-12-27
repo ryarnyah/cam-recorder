@@ -151,6 +151,7 @@ async fn persist_exports_ring_to_playable_file() {
         video_encoder: "libx264".into(),
         audio_encoder: "aac".into(),
         ffmpeg: "ffmpeg".into(),
+        ..Default::default()
     };
     let mgr = PersistManager::new(ring, storage, 16_000, 1).await.unwrap();
     let job = mgr
@@ -555,6 +556,82 @@ async fn https_ui_authentication_and_csrf() {
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 
+    // Delete-all and retention endpoints require authentication.
+    let (status, _, _) = https_request(
+        port,
+        &cert_pem,
+        Method::DELETE,
+        "/api/recordings",
+        &[],
+        vec![],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _, _) = https_request(
+        port,
+        &cert_pem,
+        Method::POST,
+        "/api/retention",
+        &[],
+        b"{\"retention_secs\":86400}".to_vec(),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // Delete all recordings and configure retention.
+    let (status, _, body) = https_request(
+        port,
+        &cert_pem,
+        Method::DELETE,
+        "/api/recordings",
+        &valid_headers,
+        vec![],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(String::from_utf8_lossy(&body).contains("\"deleted\":0"));
+
+    let (status, _, body) = https_request(
+        port,
+        &cert_pem,
+        Method::POST,
+        "/api/retention",
+        &valid_headers,
+        b"{\"retention_secs\":86400}".to_vec(),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(String::from_utf8_lossy(&body).contains("\"retention_secs\":86400"));
+
+    let (status, _, body) = https_request(
+        port,
+        &cert_pem,
+        Method::GET,
+        "/api/status",
+        &auth_headers,
+        vec![],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(String::from_utf8_lossy(&body).contains("\"retention_secs\":86400"));
+
+    let (status, _, _) = https_request(
+        port,
+        &cert_pem,
+        Method::POST,
+        "/api/retention",
+        &valid_headers,
+        b"{\"retention_secs\":999999999999}".to_vec(),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
     // Logout revokes the session cookie server-side.
     let (status, _, _) = https_request(
         port,
@@ -656,6 +733,7 @@ async fn masked_motion_at_ring_start_exports_complete_ring() {
         video_encoder: "libx264".into(),
         audio_encoder: "none".into(),
         ffmpeg: "ffmpeg".into(),
+        ..Default::default()
     };
     let mgr = PersistManager::new(ring.clone(), storage.clone(), 16_000, 1)
         .await
@@ -725,6 +803,7 @@ async fn walking_event_triggers_and_saves_motion_plus_following_footage() {
         video_encoder: "libx264".into(),
         audio_encoder: "none".into(),
         ffmpeg: "ffmpeg".into(),
+        ..Default::default()
     };
     let mgr = PersistManager::new(ring.clone(), storage.clone(), 16_000, 1)
         .await
@@ -814,6 +893,7 @@ async fn transient_walk_by_saves_complete_ring_with_following_footage() {
         video_encoder: "libx264".into(),
         audio_encoder: "none".into(),
         ffmpeg: "ffmpeg".into(),
+        ..Default::default()
     };
     let mgr = PersistManager::new(ring.clone(), storage.clone(), 16_000, 1)
         .await

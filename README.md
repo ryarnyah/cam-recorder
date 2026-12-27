@@ -17,7 +17,8 @@ through an authenticated HTTPS web interface.
   memory budget (`max_bytes`). Limits can be adjusted at runtime from the web UI.
 - **On-demand persistence**: exports the last N seconds (or the whole ring) to an MP4/MKV/WebM
   file using ffmpeg, with correct VFR frame timing, gap-padded WAV audio, and a JSON sidecar.
-  Exports run asynchronously without interrupting capture.
+  Exports run asynchronously without interrupting capture. Recordings can be deleted individually
+  or all at once from the web UI, and expire automatically after a configurable retention period.
 - **Motion detection**: scans every distinct frame in the first `movement_window_secs` of ring
   time (comparing both against the oldest frame and between consecutive frames) using an ROI mask
   (`full`, `center`, `lower_third`) and a pixel-change threshold. Catches sustained movement as
@@ -77,6 +78,8 @@ Environment: `CAMREC_CONFIG`, `CAMREC_VIDEO_DEVICE`, `CAMREC_AUDIO_DEVICE`, `CAM
 | `POST /api/ring` | `{"duration_secs": 60, "max_bytes": 268435456}` |
 | `GET /api/recordings/{name}` | Authenticated media download/streaming with Range support |
 | `DELETE /api/recordings/{name}` | Delete a recording and its sidecar |
+| `DELETE /api/recordings` | Delete all recordings and sidecars |
+| `POST /api/retention` | `{"retention_secs": 604800}` (0 disables auto-expiration) |
 | `POST /logout` | Clear session cookies |
 
 All `POST` / `DELETE` requests to authenticated endpoints require the `X-CSRF-Token` header

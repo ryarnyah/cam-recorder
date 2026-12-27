@@ -5,6 +5,7 @@ use std::io::SeekFrom;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -12,7 +13,7 @@ use futures_util::future::{join_all, try_join_all};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncSeekExt, AsyncWriteExt, BufWriter};
 use tokio::sync::{Mutex, Semaphore};
-use tracing::{error, warn};
+use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use crate::audio::unpack_audio;
@@ -32,6 +33,12 @@ const FRAME_WRITE_BATCH: usize = 64;
 const WAV_WRITE_BUFFER: usize = 256 * 1024;
 const FFMPEG_TIMEOUT_SECS: u64 = 600;
 const MAX_AUDIO_GAP_MS: i64 = 2000;
+
+/// Upper bound for recording retention (10 years); 0 disables expiration.
+pub const MAX_RETENTION_SECS: u64 = 3650 * 86_400;
+
+/// How often expired recordings are pruned in the background.
+const PRUNE_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -83,6 +90,7 @@ pub struct PersistManager {
     audio_channels: u16,
     state: Mutex<PersistState>,
     semaphore: Arc<Semaphore>,
+    retention_secs: AtomicU64,
 }
 
 impl PersistManager {
@@ -103,6 +111,7 @@ impl PersistManager {
             .await
             .with_context(|| "creating temporary storage dir")?;
         tokio::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o700)).await?;
+        let retention_secs = storage.retention_secs.unwrap_or(0);
         let mgr = Arc::new(Self {
             ring,
             storage,
@@ -110,9 +119,101 @@ impl PersistManager {
             audio_channels,
             state: Mutex::new(PersistState::default()),
             semaphore: Arc::new(Semaphore::new(1)),
+            retention_secs: AtomicU64::new(retention_secs),
         });
         mgr.refresh_recordings().await;
+        mgr.prune_expired().await;
+        mgr.spawn_pruner();
         Ok(mgr)
+    }
+
+    pub fn retention_secs(&self) -> u64 {
+        self.retention_secs.load(Ordering::Relaxed)
+    }
+
+    /// Updates the retention period and immediately prunes anything now expired.
+    pub async fn update_retention(&self, secs: u64) -> Result<usize> {
+        if secs > MAX_RETENTION_SECS {
+            bail!("retention_secs must be 0..={MAX_RETENTION_SECS}");
+        }
+        self.retention_secs.store(secs, Ordering::Relaxed);
+        Ok(self.prune_expired().await)
+    }
+
+    /// Spawns a periodic task that removes recordings older than `retention_secs`.
+    fn spawn_pruner(self: &Arc<Self>) {
+        let mgr = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(PRUNE_INTERVAL);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tick.tick().await;
+                mgr.prune_expired().await;
+            }
+        });
+    }
+
+    /// Deletes recordings whose `created_at_ms` is older than the configured retention.
+    /// Returns the number of recordings removed.
+    pub async fn prune_expired(&self) -> usize {
+        let retention_secs = self.retention_secs();
+        if retention_secs == 0 {
+            return 0;
+        }
+        let retention_ms = (retention_secs as i64).saturating_mul(1000);
+        let now = now_ms();
+        let expired: Vec<String> = self
+            .state
+            .lock()
+            .await
+            .recordings
+            .iter()
+            .filter(|r| now.saturating_sub(r.created_at_ms) >= retention_ms)
+            .map(|r| r.name.clone())
+            .collect();
+        let mut removed = 0;
+        for name in &expired {
+            match self.remove_recording_files(name).await {
+                Ok(true) => {
+                    removed += 1;
+                    info!(recording = %name, "expired recording deleted");
+                }
+                Ok(false) => {}
+                Err(e) => warn!(recording = %name, "failed to delete expired recording: {:#}", e),
+            }
+        }
+        if removed > 0 {
+            self.refresh_recordings().await;
+        }
+        removed
+    }
+
+    /// Removes every recording and sidecar from the storage directory (leaves `.tmp` intact).
+    /// Returns the number of media files deleted.
+    pub async fn delete_all_recordings(&self) -> Result<usize> {
+        let mut entries = tokio::fs::read_dir(&self.storage.dir).await?;
+        let mut deleted = 0usize;
+        while let Some(entry) = entries.next_entry().await? {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if safe_name(name).is_none() {
+                continue;
+            }
+            let Ok(meta) = tokio::fs::symlink_metadata(&path).await else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            tokio::fs::remove_file(&path).await?;
+            if !name.ends_with(".json") {
+                deleted += 1;
+            }
+        }
+        self.refresh_recordings().await;
+        Ok(deleted)
     }
 
     pub async fn status(&self) -> (Vec<Job>, Vec<Recording>) {
@@ -396,17 +497,27 @@ impl PersistManager {
     }
 
     pub async fn delete_recording(&self, name: &str) -> Result<()> {
+        if self.remove_recording_files(name).await? {
+            self.refresh_recordings().await;
+        }
+        Ok(())
+    }
+
+    /// Removes a single recording and its sidecar. Returns false if the file is already absent.
+    async fn remove_recording_files(&self, name: &str) -> Result<bool> {
         let name = safe_name(name).context("invalid recording name")?;
         let path = self.storage.dir.join(&name);
-        let meta = tokio::fs::symlink_metadata(&path).await?;
-        if meta.file_type().is_symlink() {
-            bail!("refusing to delete a symlink");
+        let Ok(meta) = tokio::fs::symlink_metadata(&path).await else {
+            let _ = tokio::fs::remove_file(self.storage.dir.join(format!("{name}.json"))).await;
+            return Ok(false);
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            bail!("refusing to delete a symlink or directory");
         }
         tokio::fs::remove_file(&path).await?;
         let sidecar = self.storage.dir.join(format!("{name}.json"));
         let _ = tokio::fs::remove_file(sidecar).await;
-        self.refresh_recordings().await;
-        Ok(())
+        Ok(true)
     }
 
     pub async fn recording_path(&self, name: &str) -> Result<PathBuf> {
@@ -926,6 +1037,7 @@ mod tests {
             video_encoder: "libx264".into(),
             audio_encoder: "none".into(),
             ffmpeg: "ffmpeg".into(),
+            ..Default::default()
         };
         let ring = Arc::new(RingBuffer::new(30_000, 16 * 1024 * 1024, false));
         let start = now_ms();
@@ -979,5 +1091,94 @@ mod tests {
     fn timestamps() {
         assert_eq!(chrono_stamp(0), "19700101-000000");
         assert_eq!(chrono_stamp(1_700_000_000_000), "20231114-221320");
+    }
+
+    fn write_fake_recording(dir: &Path, name: &str, created_at_ms: i64) {
+        let meta = Recording {
+            name: name.into(),
+            label: None,
+            size_bytes: 5,
+            created_at_ms,
+            start_ts_ms: created_at_ms - 1000,
+            end_ts_ms: created_at_ms,
+            frames: 1,
+            duration_ms: 1000,
+            container: "mp4".into(),
+        };
+        std::fs::write(dir.join(name), b"media").unwrap();
+        std::fs::write(
+            dir.join(format!("{name}.json")),
+            serde_json::to_vec(&meta).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn delete_all_removes_recordings_and_sidecars_but_keeps_tmp() {
+        let dir = tempfile::tempdir().unwrap();
+        let rec_dir = dir.path().join("recordings");
+        std::fs::create_dir_all(rec_dir.join(".tmp")).unwrap();
+        std::fs::write(rec_dir.join(".tmp").join("in-progress"), b"tmp").unwrap();
+        let now = now_ms();
+        for i in 0..3 {
+            write_fake_recording(&rec_dir, &format!("20260101-12000{i}-clip.mp4"), now);
+        }
+        let storage = StorageConfig {
+            dir: rec_dir.clone(),
+            ..Default::default()
+        };
+        let ring = Arc::new(RingBuffer::new(30_000, 1024 * 1024, false));
+        let mgr = PersistManager::new(ring, storage, 16_000, 1)
+            .await
+            .unwrap();
+        assert_eq!(mgr.status().await.1.len(), 3);
+
+        assert_eq!(mgr.delete_all_recordings().await.unwrap(), 3);
+        assert_eq!(mgr.status().await.1.len(), 0);
+        let remaining: Vec<_> = std::fs::read_dir(&rec_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0], ".tmp");
+        assert!(rec_dir.join(".tmp").join("in-progress").exists());
+    }
+
+    #[tokio::test]
+    async fn retention_prunes_expired_recordings_on_startup_and_when_updated() {
+        let dir = tempfile::tempdir().unwrap();
+        let rec_dir = dir.path().join("recordings");
+        std::fs::create_dir_all(&rec_dir).unwrap();
+        let now = now_ms();
+        write_fake_recording(&rec_dir, "20260101-000000-old.mp4", now - 120_000);
+        write_fake_recording(&rec_dir, "20260101-000001-old.mp4", now - 90_000);
+        write_fake_recording(&rec_dir, "20260101-000002-fresh.mp4", now);
+
+        let storage = StorageConfig {
+            dir: rec_dir.clone(),
+            retention_secs: Some(60),
+            ..Default::default()
+        };
+        let ring = Arc::new(RingBuffer::new(30_000, 1024 * 1024, false));
+        let mgr = PersistManager::new(ring, storage, 16_000, 1)
+            .await
+            .unwrap();
+        assert_eq!(mgr.retention_secs(), 60);
+        let (_, recordings) = mgr.status().await;
+        assert_eq!(recordings.len(), 1);
+        assert_eq!(recordings[0].name, "20260101-000002-fresh.mp4");
+        assert!(!rec_dir.join("20260101-000000-old.mp4.json").exists());
+
+        // Disabling retention keeps newly expired recordings.
+        assert_eq!(mgr.update_retention(0).await.unwrap(), 0);
+        write_fake_recording(&rec_dir, "20260101-000003-old.mp4", now - 300_000);
+        mgr.refresh_recordings().await;
+        assert_eq!(mgr.prune_expired().await, 0);
+        assert_eq!(mgr.status().await.1.len(), 2);
+
+        // Re-enabling retention deletes them immediately.
+        assert_eq!(mgr.update_retention(30).await.unwrap(), 1);
+        assert_eq!(mgr.status().await.1.len(), 1);
+        assert!(mgr.update_retention(MAX_RETENTION_SECS + 1).await.is_err());
     }
 }

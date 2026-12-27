@@ -126,9 +126,21 @@
       <div class="card">
         <div class="card-head">
           <h2>Recordings</h2>
-          <span class="pill" id="rec-count">0</span>
+          <div class="head-actions">
+            <span class="pill" id="retention-pill">no expiry</span>
+            <span class="pill" id="rec-count">0</span>
+            <button class="btn danger" id="delete-all-btn" type="button">Delete all</button>
+          </div>
         </div>
         <ul class="list" id="rec-list"><li class="empty">No recordings yet</li></ul>
+        <form id="retention-form" class="form-row retention-row">
+          <div class="field grow">
+            <label for="retention-days">Auto-delete recordings after (days, 0 = never)</label>
+            <input id="retention-days" type="number" min="0" max="3650" step="1" required>
+          </div>
+          <button class="btn" type="submit" id="retention-btn">Apply retention</button>
+        </form>
+        <p class="status-line" id="retention-msg" role="status"></p>
       </div>
     </section>
   </main>

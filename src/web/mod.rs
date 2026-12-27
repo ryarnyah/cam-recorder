@@ -18,7 +18,7 @@ use axum::extract::{ConnectInfo, Path as AxumPath, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use bytes::Bytes;
 use futures_util::stream;
@@ -94,12 +94,18 @@ pub struct StatusResponse {
     pub recordings: Vec<Recording>,
     pub username: String,
     pub storage: StorageStatus,
+    pub retention_secs: u64,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct PersistRequest {
     pub duration_secs: Option<u64>,
     pub label: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RetentionRequest {
+    pub retention_secs: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -122,6 +128,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/stream.mjpeg", get(stream_mjpeg))
         .route("/api/persist", post(persist_now))
         .route("/api/ring", post(update_ring))
+        .route("/api/retention", post(update_retention))
+        .route("/api/recordings", delete(delete_all_recordings))
         .route(
             "/api/recordings/{name}",
             get(download_recording).delete(delete_recording),
@@ -358,6 +366,7 @@ async fn status(State(state): State<Arc<AppState>>) -> Json<StatusResponse> {
             video_encoder: state.config.storage.video_encoder.clone(),
             audio_encoder: state.config.storage.audio_encoder.clone(),
         },
+        retention_secs: state.persist.retention_secs(),
     })
 }
 
@@ -481,6 +490,42 @@ async fn delete_recording(
 ) -> Response {
     match state.persist.delete_recording(&name).await {
         Ok(()) => (StatusCode::NO_CONTENT, Body::empty()).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": format!("{:#}", e) })),
+        )
+            .into_response(),
+    }
+}
+
+async fn delete_all_recordings(State(state): State<Arc<AppState>>) -> Response {
+    match state.persist.delete_all_recordings().await {
+        Ok(deleted) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "deleted": deleted })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("{:#}", e) })),
+        )
+            .into_response(),
+    }
+}
+
+async fn update_retention(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<RetentionRequest>,
+) -> Response {
+    match state.persist.update_retention(req.retention_secs).await {
+        Ok(pruned) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "retention_secs": state.persist.retention_secs(),
+                "pruned": pruned,
+            })),
+        )
+            .into_response(),
         Err(e) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": format!("{:#}", e) })),
