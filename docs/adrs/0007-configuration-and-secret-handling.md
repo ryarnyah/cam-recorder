@@ -14,8 +14,8 @@ explicitly supplied.
 - Environment-only configuration: awkward for the many structured capture/ring/web/storage
   settings and makes secrets easy to leak via process inspection.
 - Dynamic reloading of the whole config from disk: risks mid-flight changes to capture devices
-  and TLS certificates; instead, only the ring limits and on-demand persist parameters are
-  mutable at runtime via authenticated API.
+  and TLS certificates; instead, only the ring limits, on-demand persist parameters, and
+  recording retention are mutable at runtime via authenticated API (see ADR 0012).
 
 **Consequences**
 

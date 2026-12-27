@@ -5,7 +5,7 @@ Status: accepted
 Video is captured directly from Linux V4L2 device nodes using `v4l` (with the `v4l2-sys`
 feature, not `libv4l`) and memory-mapped streaming buffers. The daemon negotiates the first
 usable format from the configured FourCC, preferring camera-native `MJPG` passthrough and
-falling back to software JPEG encoding of `YUYV`, `NV12`, or `RGB3`. Multiple JPEG images
+falling back to software JPEG encoding of `YUYV`/`YVYU`, `NV12`, `YU12`/`I420`, or `RGB3`. Multiple JPEG images
 inside one V4L2 buffer are split on SOI/EOI markers.
 
 **Considered options**

@@ -52,7 +52,9 @@ in place for future pixel-level comparison enhancement.
 
 ## ADR Status
 
-Accepted. See implementation in:
+Superseded by [0011](0011-masked-ring-start-motion-detection.md). The file references below are
+historical and no longer describe the implementation (`MotionState` was removed from
+`src/v4l2.rs` and `is_motion_at_ring_start()` / `MotionMaskPattern` now live in `src/motion.rs`):
 - `src/persist.rs`: `is_motion_at_ring_start()`, `export_ring()`, `MotionMaskPattern`
 - `src/v4l2.rs`: `MotionState` integration in capture loop
 - `src/config.rs`: `movement_detection`, `movement_threshold`, `movement_window_secs`

@@ -1,6 +1,10 @@
 # HTTPS-only web UI with signed sessions and CSRF defense
 
-Status: accepted
+Status: partially superseded by [0013](0013-csrf-and-origin-checks-disabled.md) (CSRF/Origin checks disabled)
+
+> Historical note: the CSRF token and `Origin`/`Sec-Fetch-Site` enforcement described below was
+> disabled in commit `32a05a7`; see ADR 0013 for the current behavior. HTTPS-only transport,
+> signed sessions, password hashing, rate limiting, and security headers remain in force.
 
 The web UI is served exclusively over HTTPS (rustls, TLS 1.2+, `ring` crypto provider) with
 no plaintext HTTP listener. Authentication uses a PBKDF2-HMAC-SHA256 password hash (310k

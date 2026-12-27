@@ -27,10 +27,9 @@ through an authenticated HTTPS web interface.
   `ring.duration_secs` seconds. Configurable via `movement_detection`, `movement_threshold`,
   `movement_window_secs`, `movement_mask`, and `movement_pixel_tolerance` in `config.toml`.
 - **Secured web UI**: HTTPS (rustls, TLS 1.2+), PBKDF2-HMAC-SHA256 password verification,
-  HMAC-SHA256 signed sessions in `HttpOnly; Secure; SameSite=Strict` cookies, per-session CSRF
-  token + Origin/Sec-Fetch-Site checks on all state-changing requests, login rate limiting,
+  HMAC-SHA256 signed sessions in `HttpOnly; Secure; SameSite=Strict` cookies, login rate limiting,
   strict CSP and security headers, and path-traversal-safe recording downloads with HTTP Range
-  support (browser playback/seeking).
+  support (browser playback/seeking). CSRF/Origin checks are disabled (see ADR 0013).
 
 ## Build
 
@@ -70,8 +69,8 @@ Environment: `CAMREC_CONFIG`, `CAMREC_VIDEO_DEVICE`, `CAMREC_AUDIO_DEVICE`, `CAM
 
 | Page / endpoint | Purpose |
 | --- | --- |
-| `/login` | Sign-in form (rate-limited, origin-checked) |
-| `/` | Dashboard: live MJPEG view, ring stats, persist form, runtime ring limits, jobs, recordings |
+| `/login` | Sign-in form (rate-limited) |
+| `/` | Dashboard: live MJPEG view, ring stats, persist form, runtime ring limits, retention, jobs, recordings |
 | `/api/status` | JSON status (ring stats, capture details, jobs, recordings) |
 | `/api/stream.mjpeg` | Authenticated live `multipart/x-mixed-replace` MJPEG stream |
 | `POST /api/persist` | `{"duration_secs": 30, "label": "front-door"}` (or `duration_secs: null` for entire ring) |
@@ -82,9 +81,8 @@ Environment: `CAMREC_CONFIG`, `CAMREC_VIDEO_DEVICE`, `CAMREC_AUDIO_DEVICE`, `CAM
 | `POST /api/retention` | `{"retention_secs": 604800}` (0 disables auto-expiration) |
 | `POST /logout` | Clear session cookies |
 
-All `POST` / `DELETE` requests to authenticated endpoints require the `X-CSRF-Token` header
-matching the session's CSRF token (embedded in the dashboard HTML) and a same-origin
-`Origin` / `Sec-Fetch-Site`.
+All `POST` / `DELETE` requests to authenticated endpoints require a valid session cookie;
+CSRF-token and `Origin` / `Sec-Fetch-Site` checks are currently disabled (see ADR 0013).
 
 ## Security notes
 
@@ -97,6 +95,8 @@ matching the session's CSRF token (embedded in the dashboard HTML) and a same-or
 - Sessions are HMAC-signed with an expiry and are individually revoked on logout (server-side
   revocation set). To revoke all sessions immediately, restart the daemon with an ephemeral
   secret or rotate `session_secret`.
+- CSRF-token and Origin checks are disabled (ADR 0013); browser CSRF protection relies on
+  `SameSite=Strict` cookies. Avoid exposing the UI to untrusted cross-site contexts.
 - The `cam-recorder.service` unit restricts filesystem access and privileges; adjust
   `ReadWritePaths` and the service user to match your deployment.
 
