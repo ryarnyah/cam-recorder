@@ -1,6 +1,6 @@
 # Motion Detection
 
-**Status**: accepted  
+**Status**: superseded by [0011](0011-masked-ring-start-motion-detection.md)  
 **Date**: 2026-12-27  
 **Decision**: size-based proxy using oldest ring frames
 

@@ -1,9 +1,10 @@
-use cam_recorder::{audio, config, persist, ring, v4l2, web};
+use cam_recorder::{audio, config, motion, persist, ring, v4l2, web};
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
@@ -152,6 +153,36 @@ let auth = Arc::new(Auth::new(&cfg.web)?);
     )
     .await?;
 
+    // Watches the oldest frames of the ring (not the newest) so a trigger means the ring
+    // already holds the motion plus the following `ring.duration_secs` of footage.
+    if cfg.capture.movement_detection {
+        let mut detector = motion::MotionDetector::new(&cfg.capture);
+        let motion_ring = ring.clone();
+        let motion_persist = persist.clone();
+        let motion_stop = stop.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_millis(
+                motion::MONITOR_INTERVAL_MS,
+            ));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tick.tick().await;
+                if motion_stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                if detector.check_ring(&motion_ring) {
+                    match motion_persist.request_motion_export().await {
+                        Ok(job) => info!(
+                            job = %job.id,
+                            "sustained motion at ring start: saving complete ring"
+                        ),
+                        Err(e) => warn!("motion-triggered export failed: {:#}", e),
+                    }
+                }
+            }
+        });
+    }
+
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     tokio::spawn(async move {
         let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
@@ -177,6 +208,6 @@ let auth = Arc::new(Auth::new(&cfg.web)?);
     });
 
     let result = web::serve_tls(state, tls_config, shutdown_rx).await;
-    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    stop.store(true, Ordering::Relaxed);
     result.context("HTTPS server")
 }

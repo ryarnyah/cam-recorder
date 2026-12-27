@@ -15,3 +15,5 @@ decisions get the next sequential number.
 | [0007](0007-configuration-and-secret-handling.md) | Layered TOML configuration with CLI/env overrides and safe defaults |
 | [0008](0008-hardened-systemd-deployment.md) | Hardened systemd unit with dedicated service account |
 | [0009](0009-test-strategy-with-real-tools.md) | Test strategy: unit tests plus real-tool integration tests |
+| [0010](0010-motion-detection.md) | Motion detection (superseded by 0011) |
+| [0011](0011-masked-ring-start-motion-detection.md) | Masked ring-start motion detection with complete-ring export |

@@ -15,6 +15,12 @@ audio_device = "default"
 audio_rate = 16000
 audio_channels = 1
 audio_chunk_ms = 40
+# Motion detection watches the oldest ring frames; a trigger saves the complete ring
+# (motion followed by the next `ring.duration_secs` seconds).
+movement_detection = false
+movement_threshold = 5        # % of masked pixels that must change (0-100)
+movement_window_secs = 5      # seconds of sustained motion before export
+movement_mask = "full"        # "full" | "center" | "lower_third" (ROI)
 
 [ring]
 # Time span and memory budget of the compressed ring buffer.

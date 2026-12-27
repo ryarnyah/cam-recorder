@@ -582,3 +582,118 @@ async fn https_ui_authentication_and_csrf() {
     let _ = shutdown_tx.send(true);
     let _ = tokio::time::timeout(Duration::from_secs(3), server).await;
 }
+
+fn jpeg_with_rect(w: u32, h: u32, x0: u32, y0: u32, x1: u32, y1: u32) -> Bytes {
+    let mut img = image::RgbImage::from_pixel(w, h, image::Rgb([10, 10, 10]));
+    for y in y0..y1 {
+        for x in x0..x1 {
+            img.put_pixel(x, y, image::Rgb([240, 240, 240]));
+        }
+    }
+    let mut out = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 95)
+        .encode_image(&img)
+        .unwrap();
+    Bytes::from(out)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn masked_motion_at_ring_start_exports_complete_ring() {
+    if !ffmpeg_present() {
+        eprintln!("skipping motion export integration test: ffmpeg not installed");
+        return;
+    }
+    let dir = TempDir::new().unwrap();
+    let (w, h) = (80u32, 60u32);
+    let ring = Arc::new(RingBuffer::new(1000, 16 * 1024 * 1024, false));
+    let base = jpeg_with_rect(w, h, 0, 0, 0, 0);
+    let outside_roi = jpeg_with_rect(w, h, 0, 0, w, 10); // above Center ROI
+    let inside_roi = jpeg_with_rect(w, h, 10, 15, 70, 45);
+
+    let start = now_ms();
+    // Oldest pair (F0, F1) changes only outside the Center ROI.
+    ring.push(Sample {
+        ts_ms: start,
+        kind: SampleKind::Video {
+            jpeg: base.clone(),
+        },
+    });
+    ring.push(Sample {
+        ts_ms: start + 66,
+        kind: SampleKind::Video {
+            jpeg: outside_roi,
+        },
+    });
+
+    let cfg = cam_recorder::config::CaptureConfig {
+        movement_detection: true,
+        movement_threshold: 5,
+        movement_window_secs: 0,
+        movement_mask: cam_recorder::motion::MotionMaskPattern::Center,
+        ..Default::default()
+    };
+    let mut detector = cam_recorder::motion::MotionDetector::new(&cfg);
+    assert!(!detector.check_ring_at(&ring, start + 100));
+
+    // Feed the newest frames with ROI motion; detection must still look at the start of the ring.
+    ring.push(Sample {
+        ts_ms: start + 132,
+        kind: SampleKind::Video {
+            jpeg: inside_roi.clone(),
+        },
+    });
+    ring.push(Sample {
+        ts_ms: start + 198,
+        kind: SampleKind::Video {
+            jpeg: inside_roi.clone(),
+        },
+    });
+    assert!(!detector.check_ring_at(&ring, start + 200));
+
+    let storage = StorageConfig {
+        dir: dir.path().join("recordings"),
+        container: "mp4".into(),
+        video_encoder: "libx264".into(),
+        audio_encoder: "none".into(),
+        ffmpeg: "ffmpeg".into(),
+    };
+    let mgr = PersistManager::new(ring.clone(), storage.clone(), 16_000, 1)
+        .await
+        .unwrap();
+
+    // Advance the ring past its window so its oldest pair (F0, F1) now shows Center ROI motion.
+    for i in 0..6i64 {
+        ring.push(Sample {
+            ts_ms: start + 1200 + i * 66,
+            kind: SampleKind::Video {
+                jpeg: if i == 0 {
+                    base.clone()
+                } else {
+                    inside_roi.clone()
+                },
+            },
+        });
+    }
+    let stats_before = ring.stats();
+    assert!(detector.check_ring_at(&ring, now_ms()));
+    let job = mgr.request_motion_export().await.unwrap();
+
+    let mut done = None;
+    for _ in 0..120 {
+        let (jobs, recordings) = mgr.status().await;
+        if let Some(j) = jobs.iter().find(|j| j.id == job.id) {
+            if j.status == JobStatus::Done || j.status == JobStatus::Failed {
+                done = Some((j.clone(), recordings.clone()));
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let (done, recordings) = done.expect("motion export job did not finish");
+    assert_eq!(done.status, JobStatus::Done, "job failed: {:?}", done.error);
+    assert_eq!(done.frames, stats_before.video_frames as usize);
+    assert_eq!(recordings.len(), 1);
+    assert_eq!(recordings[0].start_ts_ms, stats_before.oldest_ts_ms.unwrap());
+    assert_eq!(recordings[0].end_ts_ms, stats_before.newest_ts_ms.unwrap());
+    assert_eq!(recordings[0].duration_ms, stats_before.duration_ms);
+}

@@ -20,6 +20,11 @@ use crate::config::StorageConfig;
 use crate::ring::{RingBuffer, Sample, SampleKind};
 use crate::v4l2::now_ms;
 
+pub use crate::motion::{
+    MotionDetector, MotionMaskPattern, generate_motion_mask, is_motion_at_ring_start,
+    is_motion_at_ring_start_with_threshold, masked_frame_diff_pct, motion_at_ring_start,
+};
+
 const MAX_JOBS: usize = 20;
 const MAX_STATUS_RECORDINGS: usize = 200;
 const MAX_CACHED_RECORDINGS: usize = 1000;
@@ -27,115 +32,6 @@ const FRAME_WRITE_BATCH: usize = 64;
 const WAV_WRITE_BUFFER: usize = 256 * 1024;
 const FFMPEG_TIMEOUT_SECS: u64 = 600;
 const MAX_AUDIO_GAP_MS: i64 = 2000;
-
-/// Threshold for motion detection (0-100 percent of pixel change).
-const MOTION_THRESHOLD: u8 = 5;
-
-/// Motion mask pattern types for region-of-interest detection
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MotionMaskPattern {
-    /// Full frame motion detection (all pixels monitored)
-    Full,
-    /// Center region motion detection (central area only)
-    Center,
-    /// Lower third motion detection (bottom area only)
-    LowerThird,
-}
-
-/// Generate a motion detection mask based on the pattern.
-/// The mask is 1 bit per pixel (packed into bytes), where 1 = monitor this pixel, 0 = ignore.
-fn generate_motion_mask(pattern: MotionMaskPattern, width: u32, height: u32) -> Vec<u8> {
-    let total_pixels: usize = (width * height) as usize;
-    let bytes_needed = (total_pixels + 7) / 8;
-    let mut mask = vec![0u8; bytes_needed];
-
-    match pattern {
-        MotionMaskPattern::Full => {
-            // All pixels monitored - set all bits to 1
-            for byte in mask.iter_mut() {
-                *byte = 0xFF;
-            }
-        }
-        MotionMaskPattern::Center => {
-            // Center region: 50% width, 50% height centered
-            let center_w: usize = width as usize / 2;
-            let center_h: usize = height as usize / 2;
-            let start_w: usize = (width as usize - center_w) / 2;
-            let start_h: usize = (height as usize - center_h) / 2;
-
-            for y in 0..height {
-                for x in 0..width {
-                    let pixel_idx: usize = ((y as usize) * (width as usize) + (x as usize)) / 8;
-                    let bit_idx: usize = 7 - (((y as usize) * (width as usize) + (x as usize)) % 8);
-                    if (x as usize) >= start_w && (x as usize) < start_w + center_w && (y as usize) >= start_h && (y as usize) < start_h + center_h {
-                        mask[pixel_idx] |= 1 << bit_idx;
-                    }
-                }
-            }
-        }
-        MotionMaskPattern::LowerThird => {
-            // Lower third of the frame
-            let third_h: usize = height as usize / 3;
-            let start_h: usize = height as usize - third_h;
-
-            for y in 0..height {
-                for x in 0..width {
-                    let pixel_idx: usize = ((y as usize) * (width as usize) + (x as usize)) / 8;
-                    let bit_idx: usize = 7 - (((y as usize) * (width as usize) + (x as usize)) % 8);
-                    if (y as usize) >= start_h {
-                        mask[pixel_idx] |= 1 << bit_idx;
-                    }
-                }
-            }
-        }
-    }
-
-    mask
-}
-
-/// Check if motion was detected at the start of the ring samples.
-/// Uses the oldest two frames in the ring (F0 vs F1) as a proxy for motion.
-/// Accepts optional mask for region-of-interest detection.
-/// Returns true if the size difference between frames exceeds the threshold,
-/// considering only pixels covered by the mask (if provided).
-pub fn is_motion_at_ring_start(
-    samples: &[&crate::ring::Sample],
-    mask: Option<&[u8]>,
-) -> bool {
-    if samples.len() < 2 {
-        return false;
-    }
-
-    let first_frame = &samples[0].kind;
-    let second_frame = &samples[1].kind;
-
-    // Use size-based proxy for motion detection (JPEG file size difference)
-    if let (SampleKind::Video { jpeg: first_jpeg }, SampleKind::Video { jpeg: second_jpeg }) = (first_frame, second_frame) {
-        let size_diff = (first_jpeg.len() as i32 - second_jpeg.len() as i32).abs();
-        let size_diff_pct = (size_diff as f64 / 1024.0).max(0.0) as u8;
-
-        // If mask provided, check mask coverage and apply detection method
-        if let Some(mask_data) = mask {
-            // Calculate mask coverage percentage
-            let mask_length = mask_data.len();
-            let total_pixels: f64 = 640.0 * 480.0; // approximate frame size
-            let mask_coverage_pct: f64 = (mask_length * 8) as f64 / total_pixels * 100.0;
-
-            // If mask covers significant area (>20% of frame), use size-based proxy
-            // (full pixel-level comparison with mask would require JPEG decompression)
-            if mask_coverage_pct > 20.0 {
-                return size_diff_pct > MOTION_THRESHOLD;
-            }
-            // Mask covers minimal area - fall back to no-mask behavior
-            return false;
-        }
-
-        // No mask provided: use size-based proxy (no JPEG decompression needed)
-        size_diff_pct > MOTION_THRESHOLD
-    } else {
-        false
-    }
-}
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -275,6 +171,11 @@ impl PersistManager {
         Ok(job)
     }
 
+    /// Queues a persist job that saves the complete ring on a motion trigger.
+    pub async fn request_motion_export(self: &Arc<Self>) -> Result<Job> {
+        self.request(None, Some("motion".into())).await
+    }
+
     async fn run_job(self: &Arc<Self>, job_id: &str) -> Result<()> {
         let _permit = Arc::clone(&self.semaphore)
             .acquire_owned()
@@ -318,19 +219,13 @@ impl PersistManager {
     }
 
 
+    /// Exports the ring starting at `start_ts_ms` (0 or <= oldest exports the complete ring).
     pub async fn export_ring(&self, job_id: &str, start_ts_ms: i64) -> Result<(String, usize, u64, u64)> {
         let stats = self.ring.stats();
         let (Some(oldest), Some(newest)) = (stats.oldest_ts_ms, stats.newest_ts_ms) else {
             bail!("ring buffer is empty");
         };
-        // Use motion_start_ts if provided, but cap at oldest (ring buffer limits)
-        let since = if start_ts_ms > oldest as i64 {
-            // Motion started after ring buffer began — export from motion start point
-            start_ts_ms.max(oldest as i64)
-        } else {
-            // Motion started before/at ring buffer start — export entire ring
-            oldest as i64
-        };
+        let since = start_ts_ms.max(oldest);
         let requested_ms = self
             .state
             .lock()
@@ -1014,75 +909,70 @@ mod tests {
         assert_eq!(sanitize_label("hello world!"), Some("hello_world_".into()));
     }
 
-    #[test]
-    fn motion_at_ring_start_no_motion() {
-        use crate::ring::SampleKind::Video;
-        let jpeg1 = vec![0u8; 1024];
-        let jpeg2 = vec![0u8; 1024];
-        let samples: [&Sample; 2] = [
-            &Sample {
-                ts_ms: 1000,
-                kind: Video { jpeg: jpeg1.clone().into() },
-            },
-            &Sample {
-                ts_ms: 2000,
-                kind: Video { jpeg: jpeg2.clone().into() },
-            },
-        ];
-        assert!(!crate::persist::is_motion_at_ring_start(&samples, None));
-    }
-
-    #[test]
-    fn motion_at_ring_start_with_motion() {
-        use crate::ring::SampleKind::Video;
-        let jpeg1 = vec![0u8; 100];  // much smaller size
-        let jpeg2 = vec![0u8; 10240]; // much larger size - 10x difference = ~10% threshold exceeded
-        let samples: [&Sample; 2] = [
-            &Sample {
-                ts_ms: 1000,
-                kind: Video { jpeg: jpeg1.clone().into() },
-            },
-            &Sample {
-                ts_ms: 2000,
-                kind: Video { jpeg: jpeg2.clone().into() },
-            },
-        ];
-        assert!(crate::persist::is_motion_at_ring_start(&samples, None));
-    }
-
-    #[test]
-    fn motion_at_ring_start_insufficient_samples() {
-        use crate::ring::SampleKind::Video;
-        let jpeg = vec![0u8; 1024];
-        let sample = &Sample {
-            ts_ms: 1000,
-            kind: Video { jpeg: jpeg.into() },
+    #[tokio::test]
+    async fn motion_export_saves_complete_ring() {
+        if !std::process::Command::new("ffmpeg")
+            .arg("-version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let storage = StorageConfig {
+            dir: dir.path().join("recordings"),
+            container: "mp4".into(),
+            video_encoder: "libx264".into(),
+            audio_encoder: "none".into(),
+            ffmpeg: "ffmpeg".into(),
         };
-        let samples: [&Sample; 1] = [sample];
-        assert!(!crate::persist::is_motion_at_ring_start(&samples, None));
-    }
+        let ring = Arc::new(RingBuffer::new(30_000, 16 * 1024 * 1024, false));
+        let start = now_ms();
+        for i in 0i64..8 {
+            let img = image::RgbImage::from_pixel(80, 60, image::Rgb([(40 + i * 8) as u8, 90, 180]));
+            let mut jpeg = Vec::new();
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 80)
+                .encode_image(&img)
+                .unwrap();
+            ring.push(Sample {
+                ts_ms: start + i * 100,
+                kind: SampleKind::Video {
+                    jpeg: bytes::Bytes::from(jpeg),
+                },
+            });
+        }
+        let stats = ring.stats();
+        let mgr = PersistManager::new(ring, storage.clone(), 16_000, 1)
+            .await
+            .unwrap();
+        let job = mgr.request_motion_export().await.unwrap();
+        assert_eq!(job.requested_secs, None);
+        assert_eq!(job.label.as_deref(), Some("motion"));
 
-    #[test]
-    fn motion_at_ring_start_no_video() {
-        // Audio samples have no JPEG data, so motion detection returns false
-        let pcm = vec![0u8; 64];
-        let samples: [&Sample; 2] = [
-            &Sample {
-                ts_ms: 1000,
-                kind: crate::ring::SampleKind::Audio {
-                    data: bytes::Bytes::from(pcm.clone()),
-                    compressed: false,
-                },
-            },
-            &Sample {
-                ts_ms: 2000,
-                kind: crate::ring::SampleKind::Audio {
-                    data: bytes::Bytes::from(pcm),
-                    compressed: false,
-                },
-            },
-        ];
-        assert!(!crate::persist::is_motion_at_ring_start(&samples, None));
+        let mut done = None;
+        for _ in 0..120 {
+            let (jobs, _) = mgr.status().await;
+            if let Some(j) = jobs.iter().find(|j| j.id == job.id) {
+                if j.status == JobStatus::Done || j.status == JobStatus::Failed {
+                    done = Some(j.clone());
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let done = done.expect("motion export job did not finish");
+        assert_eq!(done.status, JobStatus::Done, "job failed: {:?}", done.error);
+        assert_eq!(done.frames, stats.video_frames as usize);
+        assert_eq!(done.duration_ms, stats.duration_ms);
+        let meta: Recording = serde_json::from_slice(
+            &tokio::fs::read(storage.dir.join(format!("{}.json", done.filename.unwrap())))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(meta.start_ts_ms, stats.oldest_ts_ms.unwrap());
+        assert_eq!(meta.end_ts_ms, stats.newest_ts_ms.unwrap());
     }
 
     #[test]

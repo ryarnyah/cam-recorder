@@ -48,6 +48,9 @@ pub struct CaptureConfig {
     /// Movement detection window (seconds).
     /// How long of sustained motion before export triggers.
     pub movement_window_secs: u64,
+    /// Region of interest monitored for motion ("full", "center", "lower_third").
+    #[serde(default)]
+    pub movement_mask: crate::motion::MotionMaskPattern,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -116,6 +119,7 @@ impl Default for CaptureConfig {
             movement_detection: false,
             movement_threshold: 5,
             movement_window_secs: 5,
+            movement_mask: crate::motion::MotionMaskPattern::Full,
         }
     }
 }

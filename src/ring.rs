@@ -150,6 +150,18 @@ impl RingBuffer {
             .cloned()
             .collect()
     }
+
+    /// Returns up to `n` oldest video samples from the start of the ring, sharing payloads.
+    pub fn oldest_video_frames(&self, n: usize) -> Vec<Sample> {
+        let inner = self.inner.lock().unwrap();
+        inner
+            .samples
+            .iter()
+            .filter(|s| matches!(s.kind, SampleKind::Video { .. }))
+            .take(n)
+            .cloned()
+            .collect()
+    }
 }
 
 impl RingInner {

@@ -18,11 +18,12 @@ through an authenticated HTTPS web interface.
 - **On-demand persistence**: exports the last N seconds (or the whole ring) to an MP4/MKV/WebM
   file using ffmpeg, with correct VFR frame timing, gap-padded WAV audio, and a JSON sidecar.
   Exports run asynchronously without interrupting capture.
-- **Motion detection**: compares consecutive JPEG frames from the ring buffer; when sustained
-  motion exceeds the threshold and window duration, automatically triggers an export from the
-  motion start point to current time. Uses the oldest ring data (first two frames) as a proxy
-  for motion detection. Configurable via `movement_detection`, `movement_threshold`, and
-  `movement_window_secs` in `config.toml`.
+- **Motion detection**: compares the two oldest video frames in the ring (F0 vs F1) using an
+  ROI mask (`full`, `center`, `lower_third`) and a pixel-change threshold. When motion is
+  sustained at the ring start for `movement_window_secs`, the complete ring is exported —
+  capturing the motion plus the following `ring.duration_secs` seconds. Configurable via
+  `movement_detection`, `movement_threshold`, `movement_window_secs`, and `movement_mask` in
+  `config.toml`.
 - **Secured web UI**: HTTPS (rustls, TLS 1.2+), PBKDF2-HMAC-SHA256 password verification,
   HMAC-SHA256 signed sessions in `HttpOnly; Secure; SameSite=Strict` cookies, per-session CSRF
   token + Origin/Sec-Fetch-Site checks on all state-changing requests, login rate limiting,
