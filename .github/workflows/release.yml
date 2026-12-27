@@ -9,8 +9,9 @@ jobs:
     name: Build .deb package
     runs-on: ubuntu-latest
     strategy:
-      rust-toolchain: [stable]
-      target: [armv7-unknown-linux-gnueabihf, aarch64-unknown-linux-gnu, x86_64-unknown-linux-gnu]
+      matrix:
+        rust-toolchain: [stable]
+        target: [armv7-unknown-linux-gnueabihf, aarch64-unknown-linux-gnu, x86_64-unknown-linux-gnu]
 
     steps:
       - uses: actions/checkout@v4
