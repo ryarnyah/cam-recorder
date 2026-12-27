@@ -381,7 +381,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn rate_limit_blocks_after_five_failures() {
         let auth = test_auth();
         let ip: IpAddr = "203.0.113.7".parse().unwrap();
