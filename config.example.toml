@@ -21,6 +21,7 @@ movement_detection = false
 movement_threshold = 5        # % of masked pixels that must change (0-100)
 movement_window_secs = 5      # seconds of ring time at the start to inspect for change
 movement_mask = "full"        # "full" | "center" | "lower_third" (ROI)
+movement_pixel_tolerance = 20 # per-channel RGB change (0-255); lower = more sensitive
 
 [ring]
 # Time span and memory budget of the compressed ring buffer.

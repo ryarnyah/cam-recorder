@@ -24,8 +24,8 @@ pub const PIXEL_DIFF_TOLERANCE: u8 = 20;
 /// How often the monitor checks the oldest ring frames.
 pub const MONITOR_INTERVAL_MS: u64 = 200;
 
-/// Maximum number of decoded frames sampled from the ring-start window per check.
-const MAX_WINDOW_SAMPLES: usize = 8;
+/// Maximum number of distinct frames decoded from the ring-start window per check.
+const MAX_DECODED_FRAMES: usize = 24;
 
 /// Maximum number of oldest video frames fetched for one check.
 const MAX_RING_START_FRAMES: usize = 256;
@@ -204,17 +204,37 @@ pub fn is_motion_at_ring_start_with_threshold(
 }
 
 /// Checks for motion at the start of `samples` using either an explicit bitmask or an ROI pattern.
-///
-/// The oldest video frame is used as a baseline and compared against up to
-/// [`MAX_WINDOW_SAMPLES`] frames within `window_ms` of it, plus consecutive pairs among those
-/// frames. This detects both sustained movement and a brief movement followed by stillness,
-/// without ever inspecting the newest part of the ring.
 pub fn motion_at_ring_start(
     samples: &[&Sample],
     mask: Option<&[u8]>,
     pattern: MotionMaskPattern,
     threshold: u8,
     window_ms: i64,
+) -> bool {
+    motion_at_ring_start_with_tolerance(
+        samples,
+        mask,
+        pattern,
+        threshold,
+        window_ms,
+        PIXEL_DIFF_TOLERANCE,
+    )
+}
+
+/// Checks for motion in the first `window_ms` of ring time, comparing the oldest video frame as
+/// a baseline against every *distinct* frame in that window and each consecutive distinct pair.
+///
+/// Identical JPEG payloads are collapsed before decoding, so a static scene costs no JPEG
+/// decodes while a fast transient crossing (person walks past and leaves, returning to the
+/// original scene) is still caught by the consecutive-pair check. At most
+/// [`MAX_DECODED_FRAMES`] distinct frames are decoded per check.
+pub fn motion_at_ring_start_with_tolerance(
+    samples: &[&Sample],
+    mask: Option<&[u8]>,
+    pattern: MotionMaskPattern,
+    threshold: u8,
+    window_ms: i64,
+    tolerance: u8,
 ) -> bool {
     let Some((first, _)) = oldest_video_pair(samples) else {
         return false;
@@ -257,36 +277,45 @@ pub fn motion_at_ring_start(
         within.push(second);
     }
 
-    // Evenly sample frames across the window so checking costs are bounded (~8 decodes).
-    let stride = within.len().div_ceil(MAX_WINDOW_SAMPLES);
-    let mut selected: Vec<&Sample> = within
-        .iter()
-        .copied()
-        .step_by(stride.max(1))
-        .collect();
-    let last = *within.last().unwrap();
-    if !selected.last().is_some_and(|s| std::ptr::eq(*s, last)) {
-        selected.push(last);
+    // Collapse runs of identical JPEGs (static camera) so every real change is a candidate.
+    let mut distinct: Vec<&Sample> = Vec::new();
+    let mut prev_jpeg = first_jpeg;
+    for sample in &within {
+        let SampleKind::Video { jpeg } = &sample.kind else {
+            continue;
+        };
+        if jpeg != prev_jpeg {
+            distinct.push(sample);
+            prev_jpeg = jpeg;
+        }
+    }
+    if distinct.len() > MAX_DECODED_FRAMES {
+        let stride = distinct.len().div_ceil(MAX_DECODED_FRAMES);
+        let mut sampled: Vec<&Sample> = distinct.iter().copied().step_by(stride).collect();
+        let last = *distinct.last().unwrap();
+        if !sampled.last().is_some_and(|s| std::ptr::eq(*s, last)) {
+            sampled.push(last);
+        }
+        distinct = sampled;
     }
 
-    let mut decoded: Vec<RgbImage> = Vec::with_capacity(selected.len());
-    for sample in &selected {
+    let mut decoded: Vec<RgbImage> = Vec::with_capacity(distinct.len());
+    for sample in &distinct {
         let SampleKind::Video { jpeg } = &sample.kind else {
             continue;
         };
         let Ok(img) = image::load_from_memory(jpeg).map(|img| img.into_rgb8()) else {
             continue;
         };
-        let pct = masked_rgb_diff_pct(&first_img, &img, mask, pattern, PIXEL_DIFF_TOLERANCE)
-            .unwrap_or(0.0);
-        if pct > threshold as f64 {
+        if masked_rgb_diff_pct(&first_img, &img, mask, pattern, tolerance).unwrap_or(0.0)
+            > threshold as f64
+        {
             return true;
         }
         if let Some(prev_img) = decoded.last() {
-            let pct =
-                masked_rgb_diff_pct(prev_img, &img, mask, pattern, PIXEL_DIFF_TOLERANCE)
-                    .unwrap_or(0.0);
-            if pct > threshold as f64 {
+            if masked_rgb_diff_pct(prev_img, &img, mask, pattern, tolerance).unwrap_or(0.0)
+                > threshold as f64
+            {
                 return true;
             }
         }
@@ -304,6 +333,7 @@ pub fn motion_at_ring_start(
 pub struct MotionDetector {
     enabled: bool,
     threshold: u8,
+    tolerance: u8,
     window_ms: i64,
     pattern: MotionMaskPattern,
     armed: bool,
@@ -314,6 +344,7 @@ impl MotionDetector {
         Self {
             enabled: cfg.movement_detection,
             threshold: cfg.movement_threshold,
+            tolerance: cfg.movement_pixel_tolerance,
             window_ms: cfg.movement_window_secs.saturating_mul(1000) as i64,
             pattern: cfg.movement_mask,
             armed: true,
@@ -333,12 +364,13 @@ impl MotionDetector {
             MAX_RING_START_FRAMES,
         );
         let refs: Vec<&Sample> = frames.iter().collect();
-        let detected = motion_at_ring_start(
+        let detected = motion_at_ring_start_with_tolerance(
             &refs,
             None,
             self.pattern,
             self.threshold,
             self.window_ms,
+            self.tolerance,
         );
 
         if !detected {
@@ -675,6 +707,80 @@ mod tests {
             5,
             1000
         ));
+    }
+
+    /// Simulates a person stepping in front of the camera for `event_frames` frames and then
+    /// leaving, so the scene returns to the exact pre-event image.
+    fn simulate_transient_crossing(
+        ring_ms: u64,
+        cfg: CaptureConfig,
+        event_start_ms: i64,
+        event_frames: i64,
+    ) -> Option<(i64, crate::ring::RingStats)> {
+        let ring = RingBuffer::new(ring_ms, 16 * 1024 * 1024, false);
+        let mut detector = MotionDetector::new(&cfg);
+        let calm = jpeg_with_rect(0, 0, 0, 0);
+        let in_front = jpeg_with_rect(0, 0, 40, 30);
+        for step in 0..320i64 {
+            let ts = step * 66;
+            let offset = (ts - event_start_ms) / 66;
+            let jpeg = if offset >= 0 && offset < event_frames {
+                in_front.clone()
+            } else {
+                calm.clone()
+            };
+            ring.push(video(ts, jpeg));
+            if detector.check_ring_at(&ring, ts) {
+                return Some((ts, ring.stats()));
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn fast_transient_crossing_returning_to_baseline_triggers() {
+        let cfg = CaptureConfig {
+            movement_detection: true,
+            movement_threshold: 5,
+            movement_window_secs: 5,
+            movement_mask: MotionMaskPattern::Full,
+            ..Default::default()
+        };
+        // One 66 ms frame in front of the camera, then back to identical calm scene.
+        // Coarse sampling of the 5 s window would skip this frame entirely.
+        let event_start = 10_000i64; // ring is already full when the person walks past
+        let (ts, stats) = simulate_transient_crossing(8_000, cfg, event_start, 1)
+            .expect("fast walk-by was not detected");
+        assert!(
+            ts >= event_start + 8_000 - 5_000 - 66,
+            "detection fired too early at {ts}ms (motion still at the end of the ring)"
+        );
+        let oldest = stats.oldest_ts_ms.unwrap();
+        let newest = stats.newest_ts_ms.unwrap();
+        assert!(oldest <= event_start && event_start < newest);
+        assert!(
+            newest - event_start >= 2_000,
+            "complete ring should include footage after the event"
+        );
+    }
+
+    #[test]
+    fn tolerance_controls_sensitivity_to_subtle_changes() {
+        let base = jpeg_with_rect(0, 0, 0, 0);
+        let subtle = RgbImage::from_pixel(W, H, image::Rgb([25, 10, 10]));
+        let mut out = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 95)
+            .encode_image(&subtle)
+            .unwrap();
+        let base_img = image::load_from_memory(&base).unwrap().into_rgb8();
+        let subtle_img = image::load_from_memory(&out).unwrap().into_rgb8();
+        let pct_default =
+            masked_rgb_diff_pct(&base_img, &subtle_img, None, MotionMaskPattern::Full, 20)
+                .unwrap();
+        let pct_low =
+            masked_rgb_diff_pct(&base_img, &subtle_img, None, MotionMaskPattern::Full, 5).unwrap();
+        assert_eq!(pct_default, 0.0);
+        assert!(pct_low > 90.0, "low tolerance should catch subtle changes");
     }
 
     #[test]

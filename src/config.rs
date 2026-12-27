@@ -51,6 +51,10 @@ pub struct CaptureConfig {
     /// Region of interest monitored for motion ("full", "center", "lower_third").
     #[serde(default)]
     pub movement_mask: crate::motion::MotionMaskPattern,
+    /// Per-channel pixel difference (0-255) above which a pixel counts as changed.
+    /// Lower values detect subtler movement but are more sensitive to JPEG noise.
+    #[serde(default)]
+    pub movement_pixel_tolerance: u8,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -120,6 +124,7 @@ impl Default for CaptureConfig {
             movement_threshold: 5,
             movement_window_secs: 5,
             movement_mask: crate::motion::MotionMaskPattern::Full,
+            movement_pixel_tolerance: crate::motion::PIXEL_DIFF_TOLERANCE,
         }
     }
 }

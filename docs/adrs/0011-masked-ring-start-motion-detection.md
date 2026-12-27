@@ -30,11 +30,15 @@ not a wall-clock requirement on the oldest two frames.
   - `masked_rgb_diff_pct()` / `masked_frame_diff_pct()` compare decoded RGB frames and compute the
     percentage of *masked* pixels whose channels differ by more than `PIXEL_DIFF_TOLERANCE` (20),
     ignoring changes outside the ROI.
-  - `motion_at_ring_start()` uses the oldest video frame as a baseline and compares it against up
-    to 8 evenly sampled frames within the first `movement_window_secs` of ring time (plus
-    consecutive pairs among those samples). This detects both brief movements followed by
-    stillness and sustained movement, without ever inspecting the newest part of the ring.
-    A size-based fallback applies only to undecodable payloads with full-frame monitoring.
+  - `motion_at_ring_start()` collapses runs of identical JPEGs (static scene fast path) and
+    compares every remaining distinct frame within the first `movement_window_secs` of ring time
+    against the oldest frame *and* against its predecessor (capped at 24 decoded frames).
+    Comparing consecutive frames catches a quick walk-by that leaves and returns the scene to its
+    original state; comparing against the oldest frame catches movement followed by stillness.
+    Neither check ever inspects the newest part of the ring. A size-based fallback applies only
+    to undecodable payloads with full-frame monitoring.
+  - `capture.movement_pixel_tolerance` (default 20) sets the per-channel RGB difference above
+    which a pixel counts as changed, allowing sensitivity tuning for small or distant subjects.
   - `MotionDetector` triggers once per motion episode and re-arms only after the ring-start window
     becomes calm again.
 - A monitor task polls `RingBuffer::oldest_video_frames_until()` every 200 ms and calls
@@ -54,7 +58,9 @@ not a wall-clock requirement on the oldest two frames.
   includes up to 5 s before the movement and ~25 s after it. Setting it smaller aligns the
   trigger closer to the oldest edge and captures more of the following N seconds.
 - Manual `POST /api/persist` jobs with `duration_secs` continue to export only the last N seconds.
-- Detection decodes at most 9 JPEGs every 200 ms (~2–5 ms at 640x480); negligible CPU overhead.
-- Unit tests cover mask generation, ROI masking, threshold sensitivity, ring-start selection,
-  simulated walking events followed by stillness, and re-arming. Integration tests verify that a
-  trigger produces a recording spanning the complete ring with the event and following footage.
+- Detection decodes at most 25 JPEGs every 200 ms, and zero in a completely static scene (identical
+  JPEG payloads are skipped before decoding).
+- Unit tests cover mask generation, ROI masking, threshold and tolerance sensitivity, ring-start
+  selection, simulated walking events followed by stillness, one-frame transient crossings that
+  return to baseline, and re-arming. Integration tests verify that a trigger produces a recording
+  spanning the complete ring with the event and following footage.

@@ -159,6 +159,7 @@ let auth = Arc::new(Auth::new(&cfg.web)?);
         let mut detector = motion::MotionDetector::new(&cfg.capture);
         info!(
             threshold = cfg.capture.movement_threshold,
+            tolerance = cfg.capture.movement_pixel_tolerance,
             window_secs = cfg.capture.movement_window_secs,
             mask = ?cfg.capture.movement_mask,
             "motion detection active at ring start"

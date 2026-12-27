@@ -786,3 +786,82 @@ async fn walking_event_triggers_and_saves_motion_plus_following_footage() {
     assert_eq!(recordings[0].start_ts_ms, oldest);
     assert_eq!(recordings[0].end_ts_ms, newest);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn transient_walk_by_saves_complete_ring_with_following_footage() {
+    if !ffmpeg_present() {
+        eprintln!("skipping transient walk-by integration test: ffmpeg not installed");
+        return;
+    }
+    let dir = TempDir::new().unwrap();
+    let (w, h) = (80u32, 60u32);
+    let ring_ms = 4_000u64;
+    let event_start = 6_000i64;
+    let event_end = 6_200i64; // quick walk-by, then scene returns to identical calm
+
+    let ring = Arc::new(RingBuffer::new(ring_ms, 16 * 1024 * 1024, false));
+    let cfg = cam_recorder::config::CaptureConfig {
+        movement_detection: true,
+        movement_threshold: 5,
+        movement_window_secs: 2,
+        movement_mask: cam_recorder::motion::MotionMaskPattern::Full,
+        ..Default::default()
+    };
+    let mut detector = cam_recorder::motion::MotionDetector::new(&cfg);
+    let storage = StorageConfig {
+        dir: dir.path().join("recordings"),
+        container: "mp4".into(),
+        video_encoder: "libx264".into(),
+        audio_encoder: "none".into(),
+        ffmpeg: "ffmpeg".into(),
+    };
+    let mgr = PersistManager::new(ring.clone(), storage.clone(), 16_000, 1)
+        .await
+        .unwrap();
+
+    let calm = jpeg_with_rect(w, h, 0, 0, 0, 0);
+    let in_front = jpeg_with_rect(w, h, 0, 0, w, h);
+    let mut trigger = None;
+    for step in 0..160i64 {
+        let ts = step * 66;
+        let jpeg = if (event_start..event_end).contains(&ts) {
+            in_front.clone()
+        } else {
+            calm.clone()
+        };
+        ring.push(Sample {
+            ts_ms: ts,
+            kind: SampleKind::Video { jpeg },
+        });
+        if detector.check_ring_at(&ring, ts) {
+            trigger = Some((ts, ring.stats()));
+            break;
+        }
+    }
+    let (trigger_ts, stats) = trigger.expect("transient walk-by did not trigger");
+    assert!(
+        trigger_ts >= event_start + ring_ms as i64 - 2_000 - 66,
+        "detection fired too early at {trigger_ts}ms"
+    );
+    let oldest = stats.oldest_ts_ms.unwrap();
+    let newest = stats.newest_ts_ms.unwrap();
+    assert!(oldest <= event_start && event_start < newest);
+
+    let job = mgr.request_motion_export().await.unwrap();
+    let mut done = None;
+    for _ in 0..120 {
+        let (jobs, recordings) = mgr.status().await;
+        if let Some(j) = jobs.iter().find(|j| j.id == job.id) {
+            if j.status == JobStatus::Done || j.status == JobStatus::Failed {
+                done = Some((j.clone(), recordings.clone()));
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let (done, recordings) = done.expect("motion export did not finish");
+    assert_eq!(done.status, JobStatus::Done, "job failed: {:?}", done.error);
+    assert_eq!(recordings[0].start_ts_ms, oldest);
+    assert_eq!(recordings[0].end_ts_ms, newest);
+    assert_eq!(recordings[0].frames, stats.video_frames as usize);
+}
