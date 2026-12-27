@@ -1,0 +1,38 @@
+name: Release
+
+on:
+  release:
+    types: [published]
+
+jobs:
+  release-deb:
+    name: Build .deb package
+    runs-on: ubuntu-latest
+    strategy:
+      rust-toolchain: [stable]
+      target: [armv7-unknown-linux-gnueabihf, aarch64-unknown-linux-gnu, x86_64-unknown-linux-gnu]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: ${{ matrix.rust-toolchain }}
+
+      - name: Install multiarch deps
+        run: |
+          sudo apt update
+          sudo apt install -y g++-aarch64-linux-gnu gcc-aarch64-linux-gnu gcc-arm-linux-gnueabihf g++-arm-linux-gnueabihf
+
+      - name: Install cargo-deb
+        run: cargo install cargo-deb
+
+      - name: Build .deb package
+        run: cargo deb --target ${{ matrix.target }} --multiarch foreign
+
+      - name: Upload .deb artifact
+        uses: actions/upload-artifact@v7
+        with:
+          path: target/debian/*.deb
+          archive: false
