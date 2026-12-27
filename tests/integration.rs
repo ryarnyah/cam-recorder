@@ -162,12 +162,12 @@ async fn persist_exports_ring_to_playable_file() {
     let mut done = None;
     for _ in 0..120 {
         let (jobs, recordings) = mgr.status().await;
-        if let Some(j) = jobs.iter().find(|j| j.id == job.id) {
-            if j.status == JobStatus::Done || j.status == JobStatus::Failed {
-                done = Some((j.clone(), recordings.clone()));
-                break;
-            }
-        }
+        if let Some(j) = jobs.iter().find(|j| j.id == job.id)
+        && (j.status == JobStatus::Done || j.status == JobStatus::Failed)
+    {
+        done = Some((j.clone(), recordings.clone()));
+        break;
+    }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
     let (job, recordings) = done.expect("persist job did not finish");
@@ -737,12 +737,12 @@ async fn masked_motion_at_ring_start_exports_complete_ring() {
     let mut done = None;
     for _ in 0..120 {
         let (jobs, recordings) = mgr.status().await;
-        if let Some(j) = jobs.iter().find(|j| j.id == job.id) {
-            if j.status == JobStatus::Done || j.status == JobStatus::Failed {
-                done = Some((j.clone(), recordings.clone()));
-                break;
-            }
-        }
+        if let Some(j) = jobs.iter().find(|j| j.id == job.id)
+        && (j.status == JobStatus::Done || j.status == JobStatus::Failed)
+    {
+        done = Some((j.clone(), recordings.clone()));
+        break;
+    }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     let (done, recordings) = done.expect("motion export job did not finish");
@@ -829,12 +829,12 @@ async fn walking_event_triggers_and_saves_motion_plus_following_footage() {
     let mut done = None;
     for _ in 0..120 {
         let (jobs, recordings) = mgr.status().await;
-        if let Some(j) = jobs.iter().find(|j| j.id == job.id) {
-            if j.status == JobStatus::Done || j.status == JobStatus::Failed {
-                done = Some((j.clone(), recordings.clone()));
-                break;
-            }
-        }
+        if let Some(j) = jobs.iter().find(|j| j.id == job.id)
+        && (j.status == JobStatus::Done || j.status == JobStatus::Failed)
+    {
+        done = Some((j.clone(), recordings.clone()));
+        break;
+    }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     let (done, recordings) = done.expect("motion export did not finish");
@@ -909,12 +909,12 @@ async fn transient_walk_by_saves_complete_ring_with_following_footage() {
     let mut done = None;
     for _ in 0..120 {
         let (jobs, recordings) = mgr.status().await;
-        if let Some(j) = jobs.iter().find(|j| j.id == job.id) {
-            if j.status == JobStatus::Done || j.status == JobStatus::Failed {
-                done = Some((j.clone(), recordings.clone()));
-                break;
-            }
-        }
+        if let Some(j) = jobs.iter().find(|j| j.id == job.id)
+        && (j.status == JobStatus::Done || j.status == JobStatus::Failed)
+    {
+        done = Some((j.clone(), recordings.clone()));
+        break;
+    }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     let (done, recordings) = done.expect("motion export did not finish");

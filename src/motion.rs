@@ -53,10 +53,8 @@ pub fn generate_motion_mask(pattern: MotionMaskPattern, width: u32, height: u32)
         MotionMaskPattern::Full => {
             mask.fill(0xFF);
             // Clear trailing bits beyond the last pixel.
-            if total_pixels % 8 != 0 {
-                if let Some(last) = mask.last_mut() {
-                    *last = 0xFF << (8 - (total_pixels % 8));
-                }
+            if total_pixels % 8 != 0 && let Some(last) = mask.last_mut() {
+                *last = 0xFF << (8 - (total_pixels % 8));
             }
         }
         MotionMaskPattern::Center => {
@@ -312,12 +310,11 @@ pub fn motion_at_ring_start_with_tolerance(
         {
             return true;
         }
-        if let Some(prev_img) = decoded.last() {
-            if masked_rgb_diff_pct(prev_img, &img, mask, pattern, tolerance).unwrap_or(0.0)
+        if let Some(prev_img) = decoded.last()
+            && masked_rgb_diff_pct(prev_img, &img, mask, pattern, tolerance).unwrap_or(0.0)
                 > threshold as f64
-            {
-                return true;
-            }
+        {
+            return true;
         }
         decoded.push(img);
     }

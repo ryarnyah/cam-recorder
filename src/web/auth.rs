@@ -240,10 +240,8 @@ pub fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
         let Ok(s) = value.to_str() else { continue };
         for part in s.split(';') {
             let part = part.trim();
-            if let Some((k, v)) = part.split_once('=') {
-                if k.trim() == name {
-                    return Some(v.trim().to_string());
-                }
+            if let Some((k, v)) = part.split_once('=') && k.trim() == name {
+                return Some(v.trim().to_string());
             }
         }
     }

@@ -230,11 +230,9 @@ impl PersistManager {
     }
 
     async fn enqueue_job(&self, duration_secs: Option<u64>, label: Option<String>) -> Result<Job> {
-        if let Some(secs) = duration_secs {
-            if !(1..=3600).contains(&secs) {
-                bail!("duration_secs must be between 1 and 3600");
+        if let Some(secs) = duration_secs && !(1..=3600).contains(&secs) {
+            bail!("duration_secs must be between 1 and 3600");
             }
-        }
         let label = match label {
             Some(l) => Some(sanitize_label(&l).context("invalid label")?),
             None => None,
@@ -1088,11 +1086,10 @@ mod tests {
         let mut done = None;
         for _ in 0..120 {
             let (jobs, _) = mgr.status().await;
-            if let Some(j) = jobs.iter().find(|j| j.id == job.id) {
-                if j.status == JobStatus::Done || j.status == JobStatus::Failed {
-                    done = Some(j.clone());
-                    break;
-                }
+            if let Some(j) = jobs.iter().find(|j| j.id == job.id)
+                && (j.status == JobStatus::Done || j.status == JobStatus::Failed) {
+                done = Some(j.clone());
+                break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }

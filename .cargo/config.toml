@@ -1,9 +1,3 @@
-[build]
-targets = ["armv7-unknown-linux-gnueabihf", "aarch64-unknown-linux-gnu"]
-
-[unstable]
-platform = ["armv7-unknown-linux-gnueabihf", "aarch64-unknown-linux-gnu"]
-
 [target.aarch64-unknown-linux-gnu]
 linker = "aarch64-linux-gnu-gcc"
 

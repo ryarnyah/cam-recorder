@@ -78,13 +78,14 @@ async fn main() -> Result<()> {
     }
     cfg.validate()?;
 
+    #[allow(clippy::collapsible_if)]
     if cfg.web.password.is_some() {
-        if let Ok(meta) = std::fs::metadata(Config::resolve_path(cli.config.as_deref())) {
-            if meta.permissions().mode() & 0o077 != 0 {
-                warn!(
-                    "config file is group/world-readable while containing a plaintext password; chmod 600 it"
-                );
-            }
+        if let Ok(meta) = std::fs::metadata(Config::resolve_path(cli.config.as_deref()))
+            && meta.permissions().mode() & 0o077 != 0
+        {
+            warn!(
+                "config file is group/world-readable while containing a plaintext password; chmod 600 it"
+            );
         }
     }
     if !cfg.web.tls_cert.exists() || !cfg.web.tls_key.exists() {
