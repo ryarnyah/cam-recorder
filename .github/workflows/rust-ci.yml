@@ -10,7 +10,7 @@ on:
 
 jobs:
   test:
-    name: Test
+    name: Test (amd64)
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -49,8 +49,7 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
 
   build-deb:
-    name: Build .deb package
-    needs: test
+    name: Build .deb package (amd64)
     runs-on: ubuntu-latest
     strategy:
       rust-toolchain: [stable]
@@ -61,7 +60,7 @@ jobs:
       - name: Install Rust
         uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
-          toolchain: ${{ matrix.rust-toolchain }}
+          toolchain: stable
 
       - name: Install cargo-deb
         run: cargo install cargo-deb
@@ -76,26 +75,36 @@ jobs:
           path: target/debian/cam-recorder_0.1.0-1_amd64.deb
 
   build-rpi:
-    name: Build for Raspberry Pi
-    runs-on: ubuntu-latest
+    name: Build for Raspberry Pi (native arm runner)
+    runs-on: ubuntu-24.04-arm
     strategy:
       matrix:
-        target: [armv7-unknown-linux-gnueabihf, aarch64-unknown-linux-gnu]
+        rust-toolchain: [stable]
 
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Rust target
-        run: rustup target add ${{ matrix.target }}
+      - name: Install Rust
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: ${{ matrix.rust-toolchain }}
 
-      - name: Build for RPi
-        run: cargo build --release --target ${{ matrix.target }}
+      - name: Build release binary
+        run: cargo build --release
 
-      - name: Upload RPi build artifact
+      - name: Install cargo-deb
+        run: cargo install cargo-deb
+
+      - name: Build .deb package
+        run: |
+          cp cam-recorder.service debian/
+          cargo deb --multiarch foreign
+
+      - name: Upload .deb artifact
         uses: actions/upload-artifact@v4
         with:
-          name: cam-recorder-${{ matrix.target }}
-          path: target/${{ matrix.target }}/release/cam-recorder
+          name: cam-recorder-rpi
+          path: target/debian/cam-recorder_0.1.0-1_armhf.deb
 
   publish-docs:
     name: Publish Documentation to GitHub Pages
