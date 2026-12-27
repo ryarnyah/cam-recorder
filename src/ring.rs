@@ -162,6 +162,24 @@ impl RingBuffer {
             .cloned()
             .collect()
     }
+
+    /// Returns video samples from the start of the ring up to `until_ts_ms`
+    /// (always at least the oldest two if present), capped at `max_frames`.
+    pub fn oldest_video_frames_until(&self, until_ts_ms: i64, max_frames: usize) -> Vec<Sample> {
+        let inner = self.inner.lock().unwrap();
+        let mut out = Vec::new();
+        for s in inner
+            .samples
+            .iter()
+            .filter(|s| matches!(s.kind, SampleKind::Video { .. }))
+        {
+            if out.len() >= max_frames || (out.len() >= 2 && s.ts_ms > until_ts_ms) {
+                break;
+            }
+            out.push(s.clone());
+        }
+        out
+    }
 }
 
 impl RingInner {

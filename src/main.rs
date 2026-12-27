@@ -157,6 +157,12 @@ let auth = Arc::new(Auth::new(&cfg.web)?);
     // already holds the motion plus the following `ring.duration_secs` of footage.
     if cfg.capture.movement_detection {
         let mut detector = motion::MotionDetector::new(&cfg.capture);
+        info!(
+            threshold = cfg.capture.movement_threshold,
+            window_secs = cfg.capture.movement_window_secs,
+            mask = ?cfg.capture.movement_mask,
+            "motion detection active at ring start"
+        );
         let motion_ring = ring.clone();
         let motion_persist = persist.clone();
         let motion_stop = stop.clone();

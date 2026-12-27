@@ -1,9 +1,12 @@
 //! Masked motion detection based on the oldest frames of the ring buffer.
 //!
-//! Detection always looks at the *start* of the ring (the oldest two video frames, F0 vs F1),
-//! never the newest frames. When motion has been sustained there for `movement_window_secs`,
-//! the ring already holds the motion followed by up to `ring.duration_secs` of footage, so the
-//! trigger exports the complete ring.
+//! Detection always looks at the *start* of the ring: the oldest video frame (F0) is compared
+//! against frames within the first `movement_window_secs` of ring time, never against the newest
+//! frames. That way a movement event is detected as soon as it reaches the oldest edge of the
+//! ring — at which point the ring already holds the event followed by up to `ring.duration_secs`
+//! of footage, so the trigger exports the complete ring.
+
+use image::RgbImage;
 
 use crate::config::CaptureConfig;
 use crate::ring::{RingBuffer, Sample, SampleKind};
@@ -12,11 +15,20 @@ use crate::v4l2::now_ms;
 /// Default percentage of monitored pixels that must change to count as motion.
 pub const DEFAULT_MOTION_THRESHOLD: u8 = 5;
 
+/// Default ring-time window (ms) inspected at the start of the ring.
+pub const DEFAULT_MOTION_WINDOW_MS: i64 = 5_000;
+
 /// Per-channel difference above which a pixel counts as changed. Filters out JPEG noise.
 pub const PIXEL_DIFF_TOLERANCE: u8 = 20;
 
 /// How often the monitor checks the oldest ring frames.
 pub const MONITOR_INTERVAL_MS: u64 = 200;
+
+/// Maximum number of decoded frames sampled from the ring-start window per check.
+const MAX_WINDOW_SAMPLES: usize = 8;
+
+/// Maximum number of oldest video frames fetched for one check.
+const MAX_RING_START_FRAMES: usize = 256;
 
 /// Region of interest monitored by the motion mask.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -93,18 +105,15 @@ pub fn mask_bit_count(mask: &[u8]) -> usize {
     mask.iter().map(|b| b.count_ones() as usize).sum()
 }
 
-/// Decodes two JPEG frames and returns the percentage of *monitored* pixels whose RGB channels
-/// differ by more than `tolerance`. Returns `None` if either frame cannot be decoded or their
-/// dimensions differ.
-pub fn masked_frame_diff_pct(
-    prev_jpeg: &[u8],
-    curr_jpeg: &[u8],
+/// Returns the percentage of *monitored* pixels whose RGB channels differ by more than
+/// `tolerance`. Returns `None` if the dimensions differ or the mask does not cover the frame.
+pub fn masked_rgb_diff_pct(
+    prev: &RgbImage,
+    curr: &RgbImage,
     mask: Option<&[u8]>,
     pattern: MotionMaskPattern,
     tolerance: u8,
 ) -> Option<f64> {
-    let prev = image::load_from_memory(prev_jpeg).ok()?.into_rgb8();
-    let curr = image::load_from_memory(curr_jpeg).ok()?.into_rgb8();
     if prev.dimensions() != curr.dimensions() {
         return None;
     }
@@ -150,6 +159,20 @@ pub fn masked_frame_diff_pct(
     Some(changed as f64 * 100.0 / monitored as f64)
 }
 
+/// Decodes two JPEG frames and returns the percentage of *monitored* pixels that changed.
+/// Returns `None` if either frame cannot be decoded or their dimensions differ.
+pub fn masked_frame_diff_pct(
+    prev_jpeg: &[u8],
+    curr_jpeg: &[u8],
+    mask: Option<&[u8]>,
+    pattern: MotionMaskPattern,
+    tolerance: u8,
+) -> Option<f64> {
+    let prev = image::load_from_memory(prev_jpeg).ok()?.into_rgb8();
+    let curr = image::load_from_memory(curr_jpeg).ok()?.into_rgb8();
+    masked_rgb_diff_pct(&prev, &curr, mask, pattern, tolerance)
+}
+
 /// Returns the oldest two video samples (in chronological order) from the start of the ring.
 fn oldest_video_pair<'a>(samples: &[&'a Sample]) -> Option<(&'a Sample, &'a Sample)> {
     let mut videos = samples
@@ -160,7 +183,7 @@ fn oldest_video_pair<'a>(samples: &[&'a Sample]) -> Option<(&'a Sample, &'a Samp
 }
 
 /// Checks for motion between the oldest two video frames in `samples`, restricted to `mask`
-/// (or the full frame when `mask` is `None`).
+/// (or the full frame when `mask` is `None`), using the default ring-start window.
 pub fn is_motion_at_ring_start(samples: &[&Sample], mask: Option<&[u8]>) -> bool {
     is_motion_at_ring_start_with_threshold(samples, mask, DEFAULT_MOTION_THRESHOLD)
 }
@@ -171,54 +194,118 @@ pub fn is_motion_at_ring_start_with_threshold(
     mask: Option<&[u8]>,
     threshold: u8,
 ) -> bool {
-    motion_at_ring_start(samples, mask, MotionMaskPattern::Full, threshold)
+    motion_at_ring_start(
+        samples,
+        mask,
+        MotionMaskPattern::Full,
+        threshold,
+        DEFAULT_MOTION_WINDOW_MS,
+    )
 }
 
-/// Checks for motion at the ring start using either an explicit bitmask or an ROI pattern.
+/// Checks for motion at the start of `samples` using either an explicit bitmask or an ROI pattern.
+///
+/// The oldest video frame is used as a baseline and compared against up to
+/// [`MAX_WINDOW_SAMPLES`] frames within `window_ms` of it, plus consecutive pairs among those
+/// frames. This detects both sustained movement and a brief movement followed by stillness,
+/// without ever inspecting the newest part of the ring.
 pub fn motion_at_ring_start(
     samples: &[&Sample],
     mask: Option<&[u8]>,
     pattern: MotionMaskPattern,
     threshold: u8,
+    window_ms: i64,
 ) -> bool {
-    let Some((first, second)) = oldest_video_pair(samples) else {
+    let Some((first, _)) = oldest_video_pair(samples) else {
         return false;
     };
-    let (SampleKind::Video { jpeg: first }, SampleKind::Video { jpeg: second }) =
-        (&first.kind, &second.kind)
-    else {
+    let SampleKind::Video { jpeg: first_jpeg } = &first.kind else {
         return false;
     };
-    let Some(pct) = masked_frame_diff_pct(
-        first.as_ref(),
-        second.as_ref(),
-        mask,
-        pattern,
-        PIXEL_DIFF_TOLERANCE,
-    ) else {
+    let Ok(first_img) = image::load_from_memory(first_jpeg).map(|img| img.into_rgb8()) else {
         // Legacy size-based fallback for undecodable payloads when monitoring the full frame.
         // ROI masks always require real pixel data and never use this fallback.
         if mask.is_none() && pattern == MotionMaskPattern::Full {
-            let size_diff = first.len().abs_diff(second.len());
+            let second_jpeg = match &samples
+                .iter()
+                .copied()
+                .find(|s| matches!(s.kind, SampleKind::Video { .. }) && s.ts_ms > first.ts_ms)
+                .or_else(|| oldest_video_pair(samples).map(|(_, s)| s))
+                .map(|s| &s.kind)
+            {
+                Some(SampleKind::Video { jpeg }) => jpeg,
+                _ => return false,
+            };
+            let size_diff = first_jpeg.len().abs_diff(second_jpeg.len());
             return size_diff as f64 / 1024.0 > threshold as f64;
         }
         return false;
     };
-    pct > threshold as f64
+
+    let end_ts = first.ts_ms.saturating_add(window_ms.max(0));
+    let mut within: Vec<&Sample> = samples
+        .iter()
+        .copied()
+        .filter(|s| matches!(s.kind, SampleKind::Video { .. }) && s.ts_ms > first.ts_ms)
+        .take_while(|s| s.ts_ms <= end_ts)
+        .collect();
+    // With too-short inputs (e.g. just two frames), still compare the oldest pair.
+    if within.is_empty() {
+        let Some((_, second)) = oldest_video_pair(samples) else {
+            return false;
+        };
+        within.push(second);
+    }
+
+    // Evenly sample frames across the window so checking costs are bounded (~8 decodes).
+    let stride = within.len().div_ceil(MAX_WINDOW_SAMPLES);
+    let mut selected: Vec<&Sample> = within
+        .iter()
+        .copied()
+        .step_by(stride.max(1))
+        .collect();
+    let last = *within.last().unwrap();
+    if !selected.last().is_some_and(|s| std::ptr::eq(*s, last)) {
+        selected.push(last);
+    }
+
+    let mut decoded: Vec<RgbImage> = Vec::with_capacity(selected.len());
+    for sample in &selected {
+        let SampleKind::Video { jpeg } = &sample.kind else {
+            continue;
+        };
+        let Ok(img) = image::load_from_memory(jpeg).map(|img| img.into_rgb8()) else {
+            continue;
+        };
+        let pct = masked_rgb_diff_pct(&first_img, &img, mask, pattern, PIXEL_DIFF_TOLERANCE)
+            .unwrap_or(0.0);
+        if pct > threshold as f64 {
+            return true;
+        }
+        if let Some(prev_img) = decoded.last() {
+            let pct =
+                masked_rgb_diff_pct(prev_img, &img, mask, pattern, PIXEL_DIFF_TOLERANCE)
+                    .unwrap_or(0.0);
+            if pct > threshold as f64 {
+                return true;
+            }
+        }
+        decoded.push(img);
+    }
+    false
 }
 
-/// Tracks sustained motion at the start of the ring and fires once per motion episode.
+/// Triggers once per motion episode by inspecting the oldest `movement_window_secs` of ring time.
 ///
-/// Motion is evaluated on the oldest two video frames only. It must be detected continuously
-/// for `window_secs` before the detector triggers; it re-arms only after motion disappears from
-/// the ring start.
+/// Unlike wall-clock sustained tracking on the newest frames, this anchors detection at the
+/// *start* of the ring. As soon as a movement event reaches the oldest edge, the complete ring
+/// contains the event plus the following `ring.duration_secs`, so a trigger exports the whole ring.
 #[derive(Debug)]
 pub struct MotionDetector {
     enabled: bool,
     threshold: u8,
-    window_secs: u64,
+    window_ms: i64,
     pattern: MotionMaskPattern,
-    motion_since_ms: Option<i64>,
     armed: bool,
 }
 
@@ -227,41 +314,45 @@ impl MotionDetector {
         Self {
             enabled: cfg.movement_detection,
             threshold: cfg.movement_threshold,
-            window_secs: cfg.movement_window_secs,
+            window_ms: cfg.movement_window_secs.saturating_mul(1000) as i64,
             pattern: cfg.movement_mask,
-            motion_since_ms: None,
             armed: true,
         }
     }
 
-    /// Checks the oldest ring frames against the configured mask and window at `now_ms`.
-    /// Returns `true` when a complete-ring export should be triggered.
-    pub fn check_ring_at(&mut self, ring: &RingBuffer, now_ms: i64) -> bool {
+    /// Checks the start of the ring; returns `true` when a complete-ring export should fire.
+    pub fn check_ring_at(&mut self, ring: &RingBuffer, _now_ms: i64) -> bool {
         if !self.enabled {
             return false;
         }
-        let frames = ring.oldest_video_frames(2);
+        let Some(oldest) = ring.stats().oldest_ts_ms else {
+            return false;
+        };
+        let frames = ring.oldest_video_frames_until(
+            oldest.saturating_add(self.window_ms),
+            MAX_RING_START_FRAMES,
+        );
         let refs: Vec<&Sample> = frames.iter().collect();
-        let detected = motion_at_ring_start(&refs, None, self.pattern, self.threshold);
+        let detected = motion_at_ring_start(
+            &refs,
+            None,
+            self.pattern,
+            self.threshold,
+            self.window_ms,
+        );
 
         if !detected {
-            self.motion_since_ms = None;
             self.armed = true;
             return false;
         }
         if !self.armed {
             return false;
         }
-        let start = *self.motion_since_ms.get_or_insert(now_ms);
-        if now_ms.saturating_sub(start) >= (self.window_secs.saturating_mul(1000)) as i64 {
-            self.motion_since_ms = None;
-            self.armed = false;
-            return true;
-        }
-        false
+        self.armed = false;
+        true
     }
 
-    /// Checks the oldest ring frames using the current wall-clock time.
+    /// Checks the start of the ring using the current wall-clock time.
     pub fn check_ring(&mut self, ring: &RingBuffer) -> bool {
         self.check_ring_at(ring, now_ms())
     }
@@ -363,26 +454,40 @@ mod tests {
     }
 
     #[test]
-    fn detects_only_oldest_video_pair_in_ring() {
+    fn detects_motion_only_within_ring_start_window() {
         let base = jpeg_with_rect(0, 0, 0, 0);
         let moved = jpeg_with_rect(0, 0, 40, 30);
-        // F0 == F1 (oldest pair has no motion), newest frames differ.
+        // Change at the end of the ring, well after the inspected window: no trigger.
         let samples = [
             video(0, base.clone()),
             video(100, base.clone()),
-            video(200, moved.clone()),
+            video(200, base.clone()),
+            video(6_000, moved.clone()),
         ];
         let refs: Vec<&Sample> = samples.iter().collect();
-        assert!(!is_motion_at_ring_start(&refs, None));
+        assert!(!motion_at_ring_start(
+            &refs,
+            None,
+            MotionMaskPattern::Full,
+            5,
+            1_000
+        ));
 
-        // F0 != F1 (oldest pair has motion), newest frames are identical.
+        // Same change inside the inspected ring-start window: trigger.
         let samples = [
             video(0, base.clone()),
-            video(100, moved.clone()),
-            video(200, moved.clone()),
+            video(100, base.clone()),
+            video(200, base.clone()),
+            video(800, moved),
         ];
         let refs: Vec<&Sample> = samples.iter().collect();
-        assert!(is_motion_at_ring_start(&refs, None));
+        assert!(motion_at_ring_start(
+            &refs,
+            None,
+            MotionMaskPattern::Full,
+            5,
+            1_000
+        ));
     }
 
     #[test]
@@ -417,7 +522,7 @@ mod tests {
     }
 
     #[test]
-    fn detector_requires_sustained_motion_and_rearms_after_calm() {
+    fn detector_triggers_on_short_motion_followed_by_stillness() {
         let cfg = CaptureConfig {
             movement_detection: true,
             movement_threshold: 5,
@@ -429,24 +534,175 @@ mod tests {
 
         let calm = jpeg_with_rect(0, 0, 0, 0);
         let bottom = jpeg_with_rect(0, 20, 40, 30);
-        let top = jpeg_with_rect(0, 0, 40, 10);
+        let top = jpeg_with_rect(0, 0, 40, 7);
 
         // Motion outside the LowerThird ROI must never trigger.
         let top_ring = ring_with_pair(calm.clone(), top);
         assert!(!detector.check_ring_at(&top_ring, 10_000));
-        assert!(!detector.check_ring_at(&top_ring, 16_000));
 
-        // Sustained ROI motion for 5s triggers exactly once.
-        let motion_ring = ring_with_pair(calm.clone(), bottom.clone());
-        assert!(!detector.check_ring_at(&motion_ring, 20_000));
-        assert!(!detector.check_ring_at(&motion_ring, 24_000));
-        assert!(detector.check_ring_at(&motion_ring, 25_000));
-        assert!(!detector.check_ring_at(&motion_ring, 30_000));
+        // A brief movement inside the ROI (F0 -> F1) followed by stillness must trigger
+        // immediately when it reaches the start of the ring, without waiting 5s of motion.
+        let motion_ring = ring_with_pair(calm.clone(), bottom);
+        assert!(detector.check_ring_at(&motion_ring, 20_000));
+        assert!(!detector.check_ring_at(&motion_ring, 20_200));
 
         // Re-arm only when motion disappears from the ring start.
         let calm_ring = ring_with_pair(calm.clone(), calm);
-        assert!(!detector.check_ring_at(&calm_ring, 31_000));
-        assert!(!detector.check_ring_at(&motion_ring, 36_000));
-        assert!(detector.check_ring_at(&motion_ring, 41_000));
+        assert!(!detector.check_ring_at(&calm_ring, 21_000));
+        assert!(detector.check_ring_at(&motion_ring, 22_000));
+    }
+
+    /// Simulates a 15 fps camera with a movement event that starts at `event_start_ms`,
+    /// moves for `event_duration_ms`, and leaves a changed scene afterwards.
+    fn simulate_ring(
+        ring_ms: u64,
+        cfg: CaptureConfig,
+        event_start_ms: i64,
+        event_duration_ms: i64,
+    ) -> (RingBuffer, Option<i64>) {
+        let ring = RingBuffer::new(ring_ms, 16 * 1024 * 1024, false);
+        let mut detector = MotionDetector::new(&cfg);
+        let calm = jpeg_with_rect(0, 0, 0, 0);
+        let moving_a = jpeg_with_rect(0, 0, 18, 30);
+        let moving_b = jpeg_with_rect(18, 0, 36, 30);
+        let stopped = jpeg_with_rect(14, 0, 32, 30);
+        let mut first_trigger = None;
+
+        // 200 frames at ~66 ms (13.2 s) is enough for a 4 s ring to pass the event completely.
+        for step in 0..200i64 {
+            let ts = step * 66;
+            let jpeg = if ts < event_start_ms {
+                calm.clone()
+            } else if ts < event_start_ms + event_duration_ms {
+                if step % 2 == 0 {
+                    moving_a.clone()
+                } else {
+                    moving_b.clone()
+                }
+            } else {
+                stopped.clone()
+            };
+            ring.push(video(ts, jpeg));
+            if detector.check_ring_at(&ring, ts) {
+                first_trigger.get_or_insert(ts);
+            }
+        }
+        (ring, first_trigger)
+    }
+
+    #[test]
+    fn walking_event_triggers_when_it_reaches_ring_start() {
+        let ring_ms = 4_000;
+        let event_start_ms = 2_000;
+        let cfg = CaptureConfig {
+            movement_detection: true,
+            movement_threshold: 5,
+            movement_window_secs: 0, // compare the oldest pair only
+            movement_mask: MotionMaskPattern::Full,
+            ..Default::default()
+        };
+        let (_ring, trigger) = simulate_ring(ring_ms, cfg.clone(), event_start_ms, 400);
+        let triggered_at = trigger.expect("walking event was never detected");
+        assert!(
+            (triggered_at >= event_start_ms + ring_ms as i64 - 66)
+                && (triggered_at <= event_start_ms + ring_ms as i64 + 132),
+            "trigger must fire when the movement reaches the oldest edge of the ring, got {triggered_at}ms"
+        );
+
+        // With a 2 s inspection window, a brief movement followed by stillness is also caught.
+        let cfg_window = CaptureConfig {
+            movement_window_secs: 2,
+            ..cfg
+        };
+        let (_ring, trigger) = simulate_ring(ring_ms, cfg_window, event_start_ms, 400);
+        assert!(
+            trigger.is_some_and(|ts| ts >= event_start_ms + ring_ms as i64 - 2_000
+                && ts <= event_start_ms + ring_ms as i64 + 66),
+            "movement inside the ring-start window must trigger: {trigger:?}"
+        );
+    }
+
+    #[test]
+    fn roi_mask_prevents_outside_motion_from_triggering_in_ring() {
+        let cfg = CaptureConfig {
+            movement_detection: true,
+            movement_threshold: 5,
+            movement_window_secs: 2,
+            movement_mask: MotionMaskPattern::LowerThird,
+            ..Default::default()
+        };
+        // All changes are in the top 7 rows, above the LowerThird ROI.
+        let ring = RingBuffer::new(4_000, 16 * 1024 * 1024, false);
+        let calm = jpeg_with_rect(0, 0, 0, 0);
+        let top = jpeg_with_rect(0, 0, 40, 7);
+        for step in 0..100i64 {
+            ring.push(video(step * 66, if step % 2 == 0 { calm.clone() } else { top.clone() }));
+        }
+        let mut detector = MotionDetector::new(&cfg);
+        for step in 0..100i64 {
+            assert!(!detector.check_ring_at(&ring, step * 66));
+        }
+    }
+
+    #[test]
+    fn threshold_controls_sensitivity_to_small_movements() {
+        let base = jpeg_with_rect(0, 0, 0, 0);
+        let small = jpeg_with_rect(0, 0, 6, 6); // ~3% of the frame
+        let big = jpeg_with_rect(0, 0, 20, 20); // ~33% of the frame
+        let pct_small =
+            masked_frame_diff_pct(&base, &small, None, MotionMaskPattern::Full, 20).unwrap();
+        let pct_big = masked_frame_diff_pct(&base, &big, None, MotionMaskPattern::Full, 20).unwrap();
+        assert!(pct_small > 1.0 && pct_small < 5.0, "small: {pct_small}%");
+        assert!(pct_big > 5.0, "big: {pct_big}%");
+        assert!(!motion_at_ring_start(
+            &[&video(0, base.clone()), &video(100, small.clone())],
+            None,
+            MotionMaskPattern::Full,
+            5,
+            1000
+        ));
+        assert!(motion_at_ring_start(
+            &[&video(0, base.clone()), &video(100, small)],
+            None,
+            MotionMaskPattern::Full,
+            1,
+            1000
+        ));
+        assert!(motion_at_ring_start(
+            &[&video(0, base), &video(100, big)],
+            None,
+            MotionMaskPattern::Full,
+            5,
+            1000
+        ));
+    }
+
+    #[test]
+    fn window_detects_brief_change_between_non_adjacent_frames() {
+        let base = jpeg_with_rect(0, 0, 0, 0);
+        let moved = jpeg_with_rect(0, 0, 40, 30);
+        let samples = [
+            video(0, base.clone()),
+            video(100, base.clone()),
+            video(200, base.clone()),
+            video(300, moved.clone()),
+            video(400, moved.clone()),
+        ];
+        let refs: Vec<&Sample> = samples.iter().collect();
+        assert!(motion_at_ring_start(
+            &refs,
+            None,
+            MotionMaskPattern::Full,
+            5,
+            500
+        ));
+        // Outside the inspected window: F0 and the window frames are all calm.
+        assert!(!motion_at_ring_start(
+            &refs[..3],
+            None,
+            MotionMaskPattern::Full,
+            5,
+            150
+        ));
     }
 }
