@@ -935,6 +935,77 @@ mod tests {
     }
 
     #[test]
+    fn motion_at_ring_start_no_motion() {
+        use crate::ring::SampleKind::Video;
+        let jpeg1 = vec![0u8; 1024];
+        let jpeg2 = vec![0u8; 1024];
+        let samples: [&Sample; 2] = [
+            &Sample {
+                ts_ms: 1000,
+                kind: Video { jpeg: jpeg1.clone().into() },
+            },
+            &Sample {
+                ts_ms: 2000,
+                kind: Video { jpeg: jpeg2.clone().into() },
+            },
+        ];
+        assert!(!crate::persist::is_motion_at_ring_start(&samples));
+    }
+
+    #[test]
+    fn motion_at_ring_start_with_motion() {
+        use crate::ring::SampleKind::Video;
+        let jpeg1 = vec![0u8; 100];  // much smaller size
+        let jpeg2 = vec![0u8; 10240]; // much larger size - 10x difference = ~10% threshold exceeded
+        let samples: [&Sample; 2] = [
+            &Sample {
+                ts_ms: 1000,
+                kind: Video { jpeg: jpeg1.clone().into() },
+            },
+            &Sample {
+                ts_ms: 2000,
+                kind: Video { jpeg: jpeg2.clone().into() },
+            },
+        ];
+        assert!(crate::persist::is_motion_at_ring_start(&samples));
+    }
+
+    #[test]
+    fn motion_at_ring_start_insufficient_samples() {
+        use crate::ring::SampleKind::Video;
+        let jpeg = vec![0u8; 1024];
+        let sample = &Sample {
+            ts_ms: 1000,
+            kind: Video { jpeg: jpeg.into() },
+        };
+        let samples: [&Sample; 1] = [sample];
+        assert!(!crate::persist::is_motion_at_ring_start(&samples));
+    }
+
+    #[test]
+    fn motion_at_ring_start_no_video() {
+        // Audio samples have no JPEG data, so motion detection returns false
+        let pcm = vec![0u8; 64];
+        let samples: [&Sample; 2] = [
+            &Sample {
+                ts_ms: 1000,
+                kind: crate::ring::SampleKind::Audio {
+                    data: bytes::Bytes::from(pcm.clone()),
+                    compressed: false,
+                },
+            },
+            &Sample {
+                ts_ms: 2000,
+                kind: crate::ring::SampleKind::Audio {
+                    data: bytes::Bytes::from(pcm),
+                    compressed: false,
+                },
+            },
+        ];
+        assert!(!crate::persist::is_motion_at_ring_start(&samples));
+    }
+
+    #[test]
     fn timestamps() {
         assert_eq!(chrono_stamp(0), "19700101-000000");
         assert_eq!(chrono_stamp(1_700_000_000_000), "20231114-221320");
