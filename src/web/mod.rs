@@ -110,7 +110,7 @@ pub struct RetentionRequest {
 #[derive(Debug, Deserialize)]
 pub struct RingUpdateRequest {
     pub duration_secs: u64,
-    pub max_bytes: usize,
+    pub max_bytes: u64,
 }
 
 #[derive(Debug, Deserialize)]

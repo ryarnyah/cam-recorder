@@ -49,37 +49,11 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
 
   build-deb:
-    name: Build .deb package (amd64)
+    name: Build .deb package
     runs-on: ubuntu-latest
     strategy:
       rust-toolchain: [stable]
-
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Rust
-        uses: actions-rust-lang/setup-rust-toolchain@v1
-        with:
-          toolchain: stable
-
-      - name: Install cargo-deb
-        run: cargo install cargo-deb
-
-      - name: Build .deb package
-        run: cargo deb
-
-      - name: Upload .deb artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: cam-recorder-deb
-          path: target/debian/cam-recorder_0.1.0-1_amd64.deb
-
-  build-rpi:
-    name: Build for Raspberry Pi (native arm runner)
-    runs-on: ubuntu-24.04-arm
-    strategy:
-      matrix:
-        rust-toolchain: [stable]
+      target: [armv7-unknown-linux-gnueabihf, aarch64-unknown-linux-gnu, x86_64-unknown-linux-gnu]
 
     steps:
       - uses: actions/checkout@v4
@@ -88,23 +62,23 @@ jobs:
         uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           toolchain: ${{ matrix.rust-toolchain }}
-
-      - name: Build release binary
-        run: cargo build --release
+      
+      - name: Install
+        run: |
+          sudo apt update
+          sudo apt install -y g++-aarch64-linux-gnu gcc-aarch64-linux-gnu gcc-arm-linux-gnueabihf g++-arm-linux-gnueabihf
 
       - name: Install cargo-deb
         run: cargo install cargo-deb
 
       - name: Build .deb package
-        run: |
-          cp cam-recorder.service debian/
-          cargo deb --multiarch foreign
+        run: cargo deb --target ${{ matrix.target }} --multiarch foreign
 
       - name: Upload .deb artifact
         uses: actions/upload-artifact@v4
         with:
-          name: cam-recorder-rpi
-          path: target/debian/cam-recorder_0.1.0-1_armhf.deb
+          name: cam-recorder-deb
+          path: target/debian/cam-recorder_0.1.0-1_amd64.deb
 
   publish-docs:
     name: Publish Documentation to GitHub Pages

@@ -35,8 +35,8 @@ impl Sample {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct RingStats {
-    pub bytes: usize,
-    pub max_bytes: usize,
+    pub bytes: u64,
+    pub max_bytes: u64,
     pub utilization_pct: f64,
     pub duration_ms: u64,
     pub max_duration_ms: u64,
@@ -52,13 +52,13 @@ pub struct RingStats {
 
 struct RingInner {
     samples: VecDeque<Sample>,
-    bytes: usize,
+    bytes: u64,
     video_bytes: usize,
     audio_bytes: usize,
     video_frames: u64,
     audio_chunks: u64,
     dropped: u64,
-    max_bytes: usize,
+    max_bytes: u64,
     max_duration_ms: u64,
     zstd_audio: bool,
 }
@@ -72,7 +72,7 @@ pub struct RingBuffer {
 }
 
 impl RingBuffer {
-    pub fn new(max_duration_ms: u64, max_bytes: usize, zstd_audio: bool) -> Self {
+    pub fn new(max_duration_ms: u64, max_bytes: u64, zstd_audio: bool) -> Self {
         assert!(max_duration_ms > 0);
         assert!(max_bytes > 0);
         Self {
@@ -107,12 +107,12 @@ impl RingBuffer {
                 inner.audio_chunks += 1;
             }
         }
-        inner.bytes += len;
+        inner.bytes += len as u64;
         inner.samples.push_back(sample);
         inner.evict();
     }
 
-    pub fn set_limits(&self, max_duration_ms: u64, max_bytes: usize) {
+    pub fn set_limits(&self, max_duration_ms: u64, max_bytes: u64) {
         assert!(max_duration_ms > 0);
         assert!(max_bytes > 0);
         let mut inner = self.inner.lock().unwrap();
@@ -201,7 +201,7 @@ impl RingInner {
                 break;
             };
             let len = old.len();
-            self.bytes -= len;
+            self.bytes -= len as u64;
             match old.kind {
                 SampleKind::Video { .. } => {
                     self.video_bytes -= len;

@@ -214,7 +214,17 @@ let auth = Arc::new(Auth::new(&cfg.web)?);
         started_at_ms: v4l2::now_ms(),
     });
 
-    let result = web::serve_tls(state, tls_config, shutdown_rx).await;
+    let result = web::serve_tls(Arc::clone(&state), tls_config, shutdown_rx).await;
     stop.store(true, Ordering::Relaxed);
+    match state.persist.flush_on_shutdown().await {
+        Ok(Some(job)) if job.status == persist::JobStatus::Done => {
+            info!(job = %job.id, "final ring flush completed");
+        }
+        Ok(Some(job)) => {
+            warn!(job = %job.id, error = ?job.error, "final ring flush did not complete");
+        }
+        Ok(None) => info!("no frames in ring to flush on shutdown"),
+        Err(e) => warn!("final ring flush failed: {:#}", e),
+    }
     result.context("HTTPS server")
 }

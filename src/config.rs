@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_CONFIG_PATH: &str = "config.toml";
 pub const PBKDF2_ITERATIONS: u32 = 310_000;
+const MIN_BYTES: u64 = 1024 * 1024;              // 1 MiB
+const MAX_BYTES: u64 = 4 * 1024 * 1024 * 1024;   // 4 GiB
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -63,7 +65,7 @@ pub struct RingConfig {
     /// Maximum time span kept in the ring, in seconds.
     pub duration_secs: u64,
     /// Maximum total memory budget of the ring, in bytes.
-    pub max_bytes: usize,
+    pub max_bytes: u64,
     /// JPEG quality (1..=100) when software-encoding raw V4L2 frames.
     pub jpeg_quality: u8,
     /// Compression for audio chunks: "zstd" or "none".
@@ -242,7 +244,7 @@ impl Config {
         if !(1..=3600).contains(&self.ring.duration_secs) {
             bail!("ring.duration_secs must be between 1 and 3600");
         }
-        if !(1024 * 1024..=4 * 1024 * 1024 * 1024).contains(&self.ring.max_bytes) {
+        if !(MIN_BYTES..=MAX_BYTES).contains(&self.ring.max_bytes) {
             bail!("ring.max_bytes must be between 1 MiB and 4 GiB");
         }
         if !(1..=100).contains(&self.ring.jpeg_quality) {
