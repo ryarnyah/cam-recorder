@@ -53,8 +53,7 @@ jobs:
     needs: test
     runs-on: ubuntu-latest
     strategy:
-      matrix:
-        rust-toolchain: [stable]
+      rust-toolchain: [stable]
 
     steps:
       - uses: actions/checkout@v4
@@ -68,10 +67,54 @@ jobs:
         run: cargo install cargo-deb
 
       - name: Build .deb package
-        run: cargo deb --no-build-deps
+        run: cargo deb
 
       - name: Upload .deb artifact
         uses: actions/upload-artifact@v4
         with:
           name: cam-recorder-deb
-          path: target/debian/*.deb
+          path: target/debian/cam-recorder_0.1.0-1_amd64.deb
+
+  build-rpi:
+    name: Build for Raspberry Pi
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        target: [armv7-unknown-linux-gnueabihf, aarch64-unknown-linux-gnu]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust target
+        run: rustup target add ${{ matrix.target }}
+
+      - name: Build for RPi
+        run: cargo build --release --target ${{ matrix.target }}
+
+      - name: Upload RPi build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cam-recorder-${{ matrix.target }}
+          path: target/${{ matrix.target }}/release/cam-recorder
+
+  publish-docs:
+    name: Publish Documentation to GitHub Pages
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Pages
+        uses: actions/configure-pages@v4
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v4
+        with:
+          path: docs
+
+      - name: Deploy to GitHub Pages
+        uses: actions/deploy-pages@v4
