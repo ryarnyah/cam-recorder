@@ -229,12 +229,7 @@ impl PersistManager {
         )
     }
 
-    /// Queues a persist job for the last `duration_secs` of the ring (or the whole ring).
-    pub async fn request(
-        self: &Arc<Self>,
-        duration_secs: Option<u64>,
-        label: Option<String>,
-    ) -> Result<Job> {
+    async fn enqueue_job(&self, duration_secs: Option<u64>, label: Option<String>) -> Result<Job> {
         if let Some(secs) = duration_secs {
             if !(1..=3600).contains(&secs) {
                 bail!("duration_secs must be between 1 and 3600");
@@ -262,6 +257,16 @@ impl PersistManager {
             state.jobs.insert(0, job.clone());
             state.jobs.truncate(MAX_JOBS);
         }
+        Ok(job)
+    }
+
+    /// Queues a persist job for the last `duration_secs` of the ring (or the whole ring).
+    pub async fn request(
+        self: &Arc<Self>,
+        duration_secs: Option<u64>,
+        label: Option<String>,
+    ) -> Result<Job> {
+        let job = self.enqueue_job(duration_secs, label).await?;
         let mgr = Arc::clone(self);
         let job_id = job.id.clone();
         tokio::spawn(async move {
@@ -275,6 +280,24 @@ impl PersistManager {
     /// Queues a persist job that saves the complete ring on a motion trigger.
     pub async fn request_motion_export(self: &Arc<Self>) -> Result<Job> {
         self.request(None, Some("motion".into())).await
+    }
+
+    /// Saves the complete ring at graceful shutdown, after any in-flight export finishes.
+    pub async fn flush_on_shutdown(self: &Arc<Self>) -> Result<Option<Job>> {
+        if self.ring.stats().video_frames == 0 {
+            return Ok(None);
+        }
+        let job = self.enqueue_job(None, Some("shutdown".into())).await?;
+        let job_id = job.id.clone();
+        let mgr = Arc::clone(self);
+        tokio::time::timeout(
+            Duration::from_secs(FFMPEG_TIMEOUT_SECS + 30),
+            mgr.run_job(&job_id),
+        )
+        .await
+        .context("shutdown flush timed out")??;
+        let (jobs, _) = self.status().await;
+        Ok(jobs.into_iter().find(|j| j.id == job_id))
     }
 
     async fn run_job(self: &Arc<Self>, job_id: &str) -> Result<()> {
@@ -1085,6 +1108,60 @@ mod tests {
         .unwrap();
         assert_eq!(meta.start_ts_ms, stats.oldest_ts_ms.unwrap());
         assert_eq!(meta.end_ts_ms, stats.newest_ts_ms.unwrap());
+    }
+
+    #[tokio::test]
+    async fn flush_on_shutdown_saves_complete_ring() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = StorageConfig {
+            dir: dir.path().join("recordings"),
+            container: "mp4".into(),
+            video_encoder: "libx264".into(),
+            audio_encoder: "none".into(),
+            ffmpeg: "ffmpeg".into(),
+            ..Default::default()
+        };
+        let ring = Arc::new(RingBuffer::new(30_000, 16 * 1024 * 1024, false));
+        let mgr = PersistManager::new(ring.clone(), storage.clone(), 16_000, 1)
+            .await
+            .unwrap();
+        assert!(mgr.flush_on_shutdown().await.unwrap().is_none());
+
+        if !std::process::Command::new("ffmpeg")
+            .arg("-version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+        {
+            return;
+        }
+        let start = now_ms();
+        for i in 0i64..5 {
+            let img = image::RgbImage::from_pixel(80, 60, image::Rgb([(40 + i * 8) as u8, 90, 180]));
+            let mut jpeg = Vec::new();
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 80)
+                .encode_image(&img)
+                .unwrap();
+            ring.push(Sample {
+                ts_ms: start + i * 100,
+                kind: SampleKind::Video {
+                    jpeg: bytes::Bytes::from(jpeg),
+                },
+            });
+        }
+        let stats = ring.stats();
+        let job = mgr
+            .flush_on_shutdown()
+            .await
+            .unwrap()
+            .expect("shutdown flush job");
+        assert_eq!(job.status, JobStatus::Done, "job failed: {:?}", job.error);
+        assert_eq!(job.label.as_deref(), Some("shutdown"));
+        assert_eq!(job.frames, stats.video_frames as usize);
+        let (_, recordings) = mgr.status().await;
+        assert_eq!(recordings.len(), 1);
+        assert_eq!(recordings[0].start_ts_ms, stats.oldest_ts_ms.unwrap());
+        assert_eq!(recordings[0].end_ts_ms, stats.newest_ts_ms.unwrap());
     }
 
     #[test]
