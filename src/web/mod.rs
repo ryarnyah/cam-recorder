@@ -15,7 +15,7 @@ use anyhow::{Context, Result};
 use axum::Form;
 use axum::body::Body;
 use axum::extract::{ConnectInfo, Path as AxumPath, Request, State};
-use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -34,8 +34,7 @@ use crate::persist::{Job, PersistManager, Recording};
 use crate::ring::{RingBuffer, RingStats};
 use crate::v4l2::{CaptureCounters, VideoInfo, now_ms};
 use crate::web::auth::{
-    Auth, SESSION_COOKIE, clear_csrf_cookie, clear_session_cookie, cookie_value, csrf_cookie,
-    login_delay, session_cookie,
+    Auth, SESSION_COOKIE, clear_session_cookie, cookie_value, login_delay, session_cookie,
 };
 
 const MAX_CONNECTIONS: usize = 512;
@@ -171,13 +170,6 @@ async fn security_headers(req: Request<Body>, next: Next) -> Response {
     resp
 }
 
-fn peer_ip(req: &Request<Body>) -> std::net::IpAddr {
-    req.extensions()
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|c| c.0.ip())
-        .unwrap_or(std::net::IpAddr::from([127, 0, 0, 1]))
-}
-
 fn unauthorized(req: &Request<Body>) -> Response {
     if req.uri().path().starts_with("/api/") {
         (
@@ -202,24 +194,10 @@ async fn require_auth(
     let Some(token) = cookie_value(req.headers(), SESSION_COOKIE) else {
         return unauthorized(&req);
     };
-    let Some(session) = state.auth.verify_session(&token) else {
+    if !state.auth.verify_session(&token) {
         return unauthorized(&req);
-    };
-    if !is_safe_method(req.method()) && !state.auth.is_valid_mutation(req.headers(), &session) {
-        warn!(ip = %peer_ip(&req), "rejected request failing CSRF/origin check");
-        return (
-            StatusCode::FORBIDDEN,
-            Json(serde_json::json!({ "error": "CSRF validation failed" })),
-        )
-            .into_response();
     }
-    let mut req = req;
-    req.extensions_mut().insert(session);
     next.run(req).await
-}
-
-fn is_safe_method(method: &Method) -> bool {
-    matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
 }
 
 fn escape_html(s: &str) -> String {
@@ -245,13 +223,9 @@ async fn login_page() -> Html<String> {
 async fn login_post(
     State(state): State<Arc<AppState>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
     Form(form): Form<LoginForm>,
 ) -> Response {
     let ip = peer.ip();
-    if !auth::valid_origin(&headers) {
-        return login_failure("Cross-origin login rejected.");
-    }
     if state.auth.rate_limited(ip) {
         return login_failure("Too many failed attempts. Try again in a minute.");
     }
@@ -260,14 +234,13 @@ async fn login_post(
         .verify_credentials(&form.username, &form.password)
     {
         state.auth.clear_failures(ip);
-        let (token, session) = state.auth.create_session();
+        let token = state.auth.create_session();
         let ttl = state.auth.ttl_secs();
         info!(user = %form.username, ip = %ip, "authenticated session created");
         return Response::builder()
             .status(StatusCode::SEE_OTHER)
             .header(header::LOCATION, "/")
             .header(header::SET_COOKIE, session_cookie(&token, ttl))
-            .header(header::SET_COOKIE, csrf_cookie(&session.csrf, ttl))
             .body(Body::empty())
             .unwrap();
     }
@@ -297,18 +270,12 @@ async fn logout(State(state): State<Arc<AppState>>, req: Request<Body>) -> Respo
         .status(StatusCode::SEE_OTHER)
         .header(header::LOCATION, "/login")
         .header(header::SET_COOKIE, clear_session_cookie())
-        .header(header::SET_COOKIE, clear_csrf_cookie())
         .body(Body::empty())
         .unwrap()
 }
 
-async fn dashboard(req: Request<Body>) -> Html<String> {
-    let csrf = req
-        .extensions()
-        .get::<auth::Session>()
-        .map(|s| s.csrf.as_str())
-        .unwrap_or("");
-    Html(DASHBOARD_HTML.replace("__CSRF_TOKEN__", csrf))
+async fn dashboard() -> Html<&'static str> {
+    Html(DASHBOARD_HTML)
 }
 
 async fn style_css() -> Response {
@@ -699,9 +666,10 @@ mod tests {
     }
 
     #[test]
-    fn login_and_dashboard_templates_have_no_leftover_placeholders() {
+    fn templates_have_no_leftover_placeholders_or_csrf_code() {
         assert!(LOGIN_HTML.contains("__LOGIN_ERROR__"));
-        assert!(DASHBOARD_HTML.contains("__CSRF_TOKEN__"));
-        assert!(APP_JS.contains("X-CSRF-Token"));
+        assert!(!DASHBOARD_HTML.contains("__"));
+        assert!(!DASHBOARD_HTML.contains("csrf-token"));
+        assert!(!APP_JS.contains("X-CSRF-Token"));
     }
 }

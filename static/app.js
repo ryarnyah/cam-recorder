@@ -1,6 +1,5 @@
 "use strict";
 
-const csrfToken = document.querySelector('meta[name="csrf-token"]').getAttribute("content") || "";
 const $ = (id) => document.getElementById(id);
 let ringInputsDirty = false;
 for (const id of ["ring-seconds", "ring-mib"]) {
@@ -17,7 +16,6 @@ function setStatus(el, text, kind) {
 async function api(path, options = {}) {
   const headers = Object.assign({}, options.headers || {});
   if (options.method && options.method !== "GET") {
-    headers["X-CSRF-Token"] = csrfToken;
     headers["Content-Type"] = "application/json";
   }
   const res = await fetch(path, Object.assign({}, options, { headers, credentials: "same-origin" }));

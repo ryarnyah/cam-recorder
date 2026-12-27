@@ -29,7 +29,7 @@ through an authenticated HTTPS web interface.
 - **Secured web UI**: HTTPS (rustls, TLS 1.2+), PBKDF2-HMAC-SHA256 password verification,
   HMAC-SHA256 signed sessions in `HttpOnly; Secure; SameSite=Strict` cookies, login rate limiting,
   strict CSP and security headers, and path-traversal-safe recording downloads with HTTP Range
-  support (browser playback/seeking). CSRF/Origin checks are disabled (see ADR 0013).
+  support (browser playback/seeking). CSRF/Origin checks were removed (see ADR 0013).
 
 ## Build
 
@@ -82,7 +82,7 @@ Environment: `CAMREC_CONFIG`, `CAMREC_VIDEO_DEVICE`, `CAMREC_AUDIO_DEVICE`, `CAM
 | `POST /logout` | Clear session cookies |
 
 All `POST` / `DELETE` requests to authenticated endpoints require a valid session cookie;
-CSRF-token and `Origin` / `Sec-Fetch-Site` checks are currently disabled (see ADR 0013).
+no CSRF token or Origin check is performed (see ADR 0013).
 
 ## Security notes
 
@@ -95,7 +95,7 @@ CSRF-token and `Origin` / `Sec-Fetch-Site` checks are currently disabled (see AD
 - Sessions are HMAC-signed with an expiry and are individually revoked on logout (server-side
   revocation set). To revoke all sessions immediately, restart the daemon with an ephemeral
   secret or rotate `session_secret`.
-- CSRF-token and Origin checks are disabled (ADR 0013); browser CSRF protection relies on
+- CSRF and Origin checks are removed (ADR 0013); browser CSRF protection relies on
   `SameSite=Strict` cookies. Avoid exposing the UI to untrusted cross-site contexts.
 - The `cam-recorder.service` unit restricts filesystem access and privileges; adjust
   `ReadWritePaths` and the service user to match your deployment.

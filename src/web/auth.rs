@@ -1,4 +1,4 @@
-//! Password authentication, HMAC-signed sessions, CSRF and login rate limiting.
+//! Password authentication, HMAC-signed sessions and login rate limiting.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -12,7 +12,6 @@ use hmac_sha256::HMAC;
 use http::HeaderMap;
 use pbkdf2::pbkdf2_hmac;
 use rand::RngCore;
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
@@ -20,18 +19,10 @@ use crate::config::{PBKDF2_ITERATIONS, WebConfig};
 use crate::v4l2::now_ms;
 
 pub const SESSION_COOKIE: &str = "camrec_session";
-pub const CSRF_COOKIE: &str = "camrec_csrf";
-pub const CSRF_HEADER: &str = "x-csrf-token";
 
 const MAX_FAILED_ATTEMPTS: u32 = 5;
 const ATTEMPT_WINDOW: Duration = Duration::from_secs(60);
 const MAX_REVOKED_SESSIONS: usize = 65_536;
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Session {
-    pub csrf: String,
-    pub expires_ms: i64,
-}
 
 #[derive(Debug, Clone)]
 struct PasswordHash {
@@ -141,31 +132,22 @@ impl Auth {
         user_ok & pass_ok
     }
 
-    pub fn create_session(&self) -> (String, Session) {
+    /// Creates an HMAC-signed session token: `<expires_ms>.<nonce>.<signature>`.
+    pub fn create_session(&self) -> String {
         let expires_ms = now_ms() + (self.ttl_secs as i64) * 1000;
         let mut nonce = [0u8; 16];
-        let mut csrf_bytes = [0u8; 24];
-        let mut rng = rand::rng();
-        rng.fill_bytes(&mut nonce);
-        rng.fill_bytes(&mut csrf_bytes);
+        rand::rng().fill_bytes(&mut nonce);
         let nonce = URL_SAFE_NO_PAD.encode(nonce);
-        let csrf = URL_SAFE_NO_PAD.encode(csrf_bytes);
-        let sig = self.sign(expires_ms, &nonce, &csrf);
-        let token = format!(
-            "{expires_ms}.{nonce}.{csrf}.{}",
-            URL_SAFE_NO_PAD.encode(sig)
-        );
-        (token, Session { csrf, expires_ms })
+        let sig = self.sign(expires_ms, &nonce);
+        format!("{expires_ms}.{nonce}.{}", URL_SAFE_NO_PAD.encode(sig))
     }
 
-    fn sign(&self, expires_ms: i64, nonce: &str, csrf: &str) -> [u8; 32] {
+    fn sign(&self, expires_ms: i64, nonce: &str) -> [u8; 32] {
         let mut mac = HMAC::new(self.secret);
-        mac.update(b"camrec-session:v1|");
+        mac.update(b"camrec-session:v2|");
         mac.update(expires_ms.to_string().as_bytes());
         mac.update(b"|");
         mac.update(nonce.as_bytes());
-        mac.update(b"|");
-        mac.update(csrf.as_bytes());
         mac.finalize()
     }
 
@@ -200,42 +182,26 @@ impl Auth {
         revoked.insert(digest, expires_ms);
     }
 
-    pub fn verify_session(&self, token: &str) -> Option<Session> {
+    pub fn verify_session(&self, token: &str) -> bool {
         let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
         if self.revoked.lock().unwrap().contains_key(&digest) {
-            return None;
+            return false;
         }
         let parts: Vec<&str> = token.split('.').collect();
-        if parts.len() != 4 {
-            return None;
+        if parts.len() != 3 {
+            return false;
         }
-        let expires_ms: i64 = parts[0].parse().ok()?;
-        if expires_ms <= now_ms() {
-            return None;
+        let expires_ms: i64 = parts[0].parse().ok().unwrap_or(0);
+        let now = now_ms();
+        if expires_ms <= now || expires_ms > now + 86_400_000 * 31 {
+            return false;
         }
-        // Cap session lifetime to prevent tokens with absurd expiry values.
-        if expires_ms > now_ms() + 86_400_000 * 31 {
-            return None;
-        }
-        let sig = URL_SAFE_NO_PAD.decode(parts[3]).ok()?;
-        if sig.len() != 32 {
-            return None;
-        }
-        let expected = self.sign(expires_ms, parts[1], parts[2]);
-        if !bool::from(sig.as_slice().ct_eq(expected.as_slice())) {
-            return None;
-        }
-        let csrf = parts[2].to_string();
-        if URL_SAFE_NO_PAD.decode(&csrf).is_err() {
-            return None;
-        }
-        Some(Session { csrf, expires_ms })
-    }
-
-    /// Validates the per-session CSRF header and same-origin request properties.
-    /// CSRF token checks are disabled; any value in the CSRF header is accepted.
-    pub fn is_valid_mutation(&self, _headers: &HeaderMap, _session: &Session) -> bool {
-        true
+        let sig = URL_SAFE_NO_PAD.decode(parts[2]).ok();
+        let Some(sig) = sig.filter(|s| s.len() == 32) else {
+            return false;
+        };
+        let expected = self.sign(expires_ms, parts[1]);
+        bool::from(sig.as_slice().ct_eq(expected.as_slice()))
     }
 
     pub fn rate_limited(&self, ip: IpAddr) -> bool {
@@ -269,11 +235,6 @@ impl Auth {
     }
 }
 
-/// Accepts any origin (cross-origin requests allowed).
-pub fn valid_origin(_headers: &HeaderMap) -> bool {
-    true
-}
-
 pub fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
     for value in headers.get_all("cookie") {
         let Ok(s) = value.to_str() else { continue };
@@ -295,16 +256,8 @@ pub fn session_cookie(token: &str, ttl_secs: u64) -> String {
     )
 }
 
-pub fn csrf_cookie(csrf: &str, ttl_secs: u64) -> String {
-    format!("{CSRF_COOKIE}={csrf}; Path=/; Max-Age={ttl_secs}; Secure; SameSite=Strict")
-}
-
 pub fn clear_session_cookie() -> String {
     format!("{SESSION_COOKIE}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Strict")
-}
-
-pub fn clear_csrf_cookie() -> String {
-    format!("{CSRF_COOKIE}=; Path=/; Max-Age=0; Secure; SameSite=Strict")
 }
 
 /// Constant-time-ish delay to slow down online password guessing.
@@ -341,43 +294,43 @@ mod tests {
     #[test]
     fn session_signature_and_tampering() {
         let auth = test_auth();
-        let (token, session) = auth.create_session();
-        assert_eq!(auth.verify_session(&token).unwrap().csrf, session.csrf);
+        let token = auth.create_session();
+        assert!(auth.verify_session(&token));
         let mut tampered = token.clone();
         tampered.pop();
         tampered.push(if token.ends_with('A') { 'B' } else { 'A' });
-        assert!(auth.verify_session(&tampered).is_none());
-        let forged = format!("{}.AAAA.AAAA.AAAA", now_ms() + 60_000);
-        assert!(auth.verify_session(&forged).is_none());
-        let expired = "1.AAAA.AAAA.AAAA".to_string();
-        assert!(auth.verify_session(&expired).is_none());
+        assert!(!auth.verify_session(&tampered));
+        let forged = format!("{}.AAAA.AAAA", now_ms() + 60_000);
+        assert!(!auth.verify_session(&forged));
+        let expired = "1.AAAA.AAAA".to_string();
+        assert!(!auth.verify_session(&expired));
     }
 
     #[test]
     fn logout_revokes_session() {
         let auth = test_auth();
-        let (token, _) = auth.create_session();
-        assert!(auth.verify_session(&token).is_some());
+        let token = auth.create_session();
+        assert!(auth.verify_session(&token));
         auth.revoke(&token);
-        assert!(auth.verify_session(&token).is_none());
+        assert!(!auth.verify_session(&token));
     }
 
     #[test]
     fn revocations_survive_many_logouts_and_prune_expired_entries() {
         let auth = test_auth();
-        let tokens: Vec<String> = (0..5000).map(|_| auth.create_session().0).collect();
+        let tokens: Vec<String> = (0..5000).map(|_| auth.create_session()).collect();
         for token in &tokens {
             auth.revoke(token);
         }
         // None of the revoked sessions may become valid again.
         for token in &tokens {
-            assert!(auth.verify_session(token).is_none());
+            assert!(!auth.verify_session(token));
         }
         // Expired revocations are pruned on the next revoke without dropping live ones.
-        let expired = "1.AAAA.AAAA.AAAA".to_string();
+        let expired = "1.AAAA.AAAA".to_string();
         auth.revoke(&expired);
         assert_eq!(auth.revoked.lock().unwrap().len(), 5000);
-        assert!(auth.verify_session(&tokens[0]).is_none());
+        assert!(!auth.verify_session(&tokens[0]));
     }
 
     #[test]

@@ -34,8 +34,7 @@ bound stored footage and to clear the whole archive from the web UI.
   `Recording.created_at_ms` (when the export was written).
 - `DELETE /api/recordings` removes all media files and `.json` sidecars in the storage directory;
   `POST /api/retention` sets retention in seconds and prunes immediately. Both are authenticated
-  like other mutating endpoints and handled through CSRF/origin middleware (currently disabled;
-  see ADR 0013).
+  like other mutating endpoints (see ADR 0013).
 - The dashboard's Recordings card shows a **Delete all** button and an **Auto-delete recordings
   after (seconds, 0 = never)** field initialized from `/api/status` `retention_secs`, which is
   loaded from `config.toml`.

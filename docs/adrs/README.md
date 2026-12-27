@@ -18,4 +18,4 @@ decisions get the next sequential number.
 | [0010](0010-motion-detection.md) | Motion detection (superseded by 0011) |
 | [0011](0011-masked-ring-start-motion-detection.md) | Masked ring-start motion detection with complete-ring export |
 | [0012](0012-recording-retention-and-bulk-delete.md) | Recording retention/expiration and GUI bulk deletion |
-| [0013](0013-csrf-and-origin-checks-disabled.md) | CSRF and Origin checks disabled on mutating requests |
+| [0013](0013-csrf-and-origin-checks-disabled.md) | Remove CSRF and Origin checks and dead code |

@@ -19,6 +19,5 @@ fed from a `tokio::sync::watch` channel holding the latest JPEG frame, throttled
 
 - Live frames are best-effort and can be shared with the ring via `Bytes` cloning; no frame
   queue accumulates for slow viewers.
-- The dashboard injects the session CSRF token into a `<meta>` tag and renders server data
-  with `textContent` only, avoiding injected markup.
+- The dashboard renders server data with `textContent` only, avoiding injected markup.
 - Changing static assets requires a rebuild, which is acceptable for a single-binary daemon.

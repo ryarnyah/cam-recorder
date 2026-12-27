@@ -288,7 +288,7 @@ fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn https_ui_authentication_and_csrf() {
+async fn https_ui_authentication() {
     if !openssl_present() {
         eprintln!("skipping HTTPS integration test: openssl not installed");
         return;
@@ -391,7 +391,7 @@ async fn https_ui_authentication_and_csrf() {
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 
-    // Correct credentials yield session + CSRF cookies.
+    // Correct credentials yield a signed session cookie.
     let (status, headers, _) = https_request(
         port,
         &cert_pem,
@@ -408,31 +408,18 @@ async fn https_ui_authentication_and_csrf() {
         .iter()
         .map(|v| v.to_str().unwrap())
         .collect();
-    let session = cookies
-        .iter()
-        .find_map(|c| {
-            c.strip_prefix("camrec_session=")
-                .map(|s| s.split(';').next().unwrap())
-        })
-        .unwrap();
-    let csrf_cookie = cookies
-        .iter()
-        .find_map(|c| {
-            c.strip_prefix("camrec_csrf=")
-                .map(|s| s.split(';').next().unwrap())
-        })
-        .unwrap();
+    assert_eq!(cookies.len(), 1, "only the session cookie should be set");
+    let cookie = cookies[0];
+    assert!(cookie.starts_with("camrec_session="));
     assert!(
-        cookies.iter().any(|c| c.contains("HttpOnly")
-            && c.contains("Secure")
-            && c.contains("SameSite=Strict"))
+        cookie.contains("HttpOnly")
+            && cookie.contains("Secure")
+            && cookie.contains("SameSite=Strict")
     );
+    let session = cookie.split(';').next().unwrap();
+    let auth_headers = [("cookie", session)];
 
-    let cookie = format!("camrec_session={session}; camrec_csrf={csrf_cookie}");
-    let auth_headers = [("cookie", cookie.as_str())];
-    let origin = format!("https://localhost:{port}");
-
-    // Dashboard loads with embedded CSRF token.
+    // Dashboard loads for an authenticated session.
     let (status, _, body) = https_request(
         port,
         &cert_pem,
@@ -445,12 +432,6 @@ async fn https_ui_authentication_and_csrf() {
     .await;
     assert_eq!(status, StatusCode::OK);
     let html = String::from_utf8_lossy(&body);
-    let csrf = html
-        .split("<meta name=\"csrf-token\" content=\"")
-        .nth(1)
-        .and_then(|s| s.split('"').next())
-        .unwrap();
-    assert!(!csrf.is_empty());
     assert!(html.contains("id=\"retention-seconds\""));
     assert!(html.contains("(seconds, 0 = never)"));
 
@@ -481,29 +462,21 @@ async fn https_ui_authentication_and_csrf() {
     // Retention shown in the GUI defaults to the configured TOML value.
     assert!(String::from_utf8_lossy(&body).contains("\"retention_secs\":3600"));
 
-    // Mutating requests no longer require CSRF token or same-origin check.
-    // All authenticated requests are accepted.
-    let mut origin_bad = auth_headers.to_vec();
-    origin_bad.push(("origin", "https://evil.example"));
-    origin_bad.push(("x-csrf-token", csrf));
-    origin_bad.push(("content-type", "application/json"));
+    // Mutating requests require only a valid session cookie (ADR 0013).
+    let mut valid_headers = auth_headers.to_vec();
+    valid_headers.push(("origin", "https://evil.example"));
+    valid_headers.push(("content-type", "application/json"));
     let (status, _, _) = https_request(
         port,
         &cert_pem,
         Method::POST,
         "/api/persist",
-        &origin_bad,
+        &valid_headers,
         b"{\"duration_secs\":10}".to_vec(),
         None,
     )
     .await;
-    // Forbidden is no longer returned; request is accepted.
     assert_eq!(status, StatusCode::ACCEPTED);
-
-    let mut valid_headers = auth_headers.to_vec();
-    valid_headers.push(("origin", origin.as_str()));
-    valid_headers.push(("x-csrf-token", csrf));
-    valid_headers.push(("content-type", "application/json"));
 
     let (status, _, _) = https_request(
         port,
