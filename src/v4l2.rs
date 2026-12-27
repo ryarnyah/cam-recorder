@@ -211,7 +211,7 @@ fn negotiate_format(dev: &Device, cfg: &CaptureConfig) -> Result<(Format, &'stat
     };
 
     let mut candidates: Vec<String> = vec![cfg.preferred_format.to_ascii_uppercase()];
-    for c in ["MJPG", "YUYV", "NV12", "YU12", "RGB3"] {
+    for c in ["MJPG", "JPEG", "YUYV", "NV12", "YU12", "RGB3"] {
         let c = c.to_string();
         if !candidates.contains(&c) {
             candidates.push(c);

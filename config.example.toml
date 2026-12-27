@@ -7,7 +7,7 @@ video_device = "/dev/video0"
 width = 640
 height = 480
 fps = 15
-# Preferred V4L2 fourcc; falls back to MJPG, YUYV, NV12, RGB3.
+# Preferred V4L2 fourcc; falls back to MJPG, JPEG, YUYV, NV12, RGB3.
 preferred_format = "MJPG"
 buffers = 4
 # ALSA capture device (V4L2 cameras expose audio via ALSA). Set to "" to disable audio.
