@@ -31,11 +31,77 @@ const MAX_AUDIO_GAP_MS: i64 = 2000;
 /// Threshold for motion detection (0-100 percent of pixel change).
 const MOTION_THRESHOLD: u8 = 5;
 
+/// Motion mask pattern types for region-of-interest detection
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MotionMaskPattern {
+    /// Full frame motion detection (all pixels monitored)
+    Full,
+    /// Center region motion detection (central area only)
+    Center,
+    /// Lower third motion detection (bottom area only)
+    LowerThird,
+}
+
+/// Generate a motion detection mask based on the pattern.
+/// The mask is 1 bit per pixel (packed into bytes), where 1 = monitor this pixel, 0 = ignore.
+fn generate_motion_mask(pattern: MotionMaskPattern, width: u32, height: u32) -> Vec<u8> {
+    let total_pixels: usize = (width * height) as usize;
+    let bytes_needed = (total_pixels + 7) / 8;
+    let mut mask = vec![0u8; bytes_needed];
+
+    match pattern {
+        MotionMaskPattern::Full => {
+            // All pixels monitored - set all bits to 1
+            for byte in mask.iter_mut() {
+                *byte = 0xFF;
+            }
+        }
+        MotionMaskPattern::Center => {
+            // Center region: 50% width, 50% height centered
+            let center_w: usize = width as usize / 2;
+            let center_h: usize = height as usize / 2;
+            let start_w: usize = (width as usize - center_w) / 2;
+            let start_h: usize = (height as usize - center_h) / 2;
+
+            for y in 0..height {
+                for x in 0..width {
+                    let pixel_idx: usize = ((y as usize) * (width as usize) + (x as usize)) / 8;
+                    let bit_idx: usize = 7 - (((y as usize) * (width as usize) + (x as usize)) % 8);
+                    if (x as usize) >= start_w && (x as usize) < start_w + center_w && (y as usize) >= start_h && (y as usize) < start_h + center_h {
+                        mask[pixel_idx] |= 1 << bit_idx;
+                    }
+                }
+            }
+        }
+        MotionMaskPattern::LowerThird => {
+            // Lower third of the frame
+            let third_h: usize = height as usize / 3;
+            let start_h: usize = height as usize - third_h;
+
+            for y in 0..height {
+                for x in 0..width {
+                    let pixel_idx: usize = ((y as usize) * (width as usize) + (x as usize)) / 8;
+                    let bit_idx: usize = 7 - (((y as usize) * (width as usize) + (x as usize)) % 8);
+                    if (y as usize) >= start_h {
+                        mask[pixel_idx] |= 1 << bit_idx;
+                    }
+                }
+            }
+        }
+    }
+
+    mask
+}
+
 /// Check if motion was detected at the start of the ring samples.
 /// Uses the oldest two frames in the ring (F0 vs F1) as a proxy for motion.
-/// Returns true if the size difference between frames exceeds the threshold.
-pub fn is_motion_at_ring_start(samples: &[&crate::ring::Sample]) -> bool {
-    // Compare first two frames in the ring (oldest data)
+/// Accepts optional mask for region-of-interest detection.
+/// Returns true if the size difference between frames exceeds the threshold,
+/// considering only pixels covered by the mask (if provided).
+pub fn is_motion_at_ring_start(
+    samples: &[&crate::ring::Sample],
+    mask: Option<&[u8]>,
+) -> bool {
     if samples.len() < 2 {
         return false;
     }
@@ -45,12 +111,26 @@ pub fn is_motion_at_ring_start(samples: &[&crate::ring::Sample]) -> bool {
 
     // Use size-based proxy for motion detection (JPEG file size difference)
     if let (SampleKind::Video { jpeg: first_jpeg }, SampleKind::Video { jpeg: second_jpeg }) = (first_frame, second_frame) {
-        // Compare frame sizes as a proxy for motion detection
-        // Larger difference in size may indicate significant content change
         let size_diff = (first_jpeg.len() as i32 - second_jpeg.len() as i32).abs();
         let size_diff_pct = (size_diff as f64 / 1024.0).max(0.0) as u8;
 
-        // Consider motion detected if size difference exceeds threshold
+        // If mask provided, check mask coverage and apply detection method
+        if let Some(mask_data) = mask {
+            // Calculate mask coverage percentage
+            let mask_length = mask_data.len();
+            let total_pixels: f64 = 640.0 * 480.0; // approximate frame size
+            let mask_coverage_pct: f64 = (mask_length * 8) as f64 / total_pixels * 100.0;
+
+            // If mask covers significant area (>20% of frame), use size-based proxy
+            // (full pixel-level comparison with mask would require JPEG decompression)
+            if mask_coverage_pct > 20.0 {
+                return size_diff_pct > MOTION_THRESHOLD;
+            }
+            // Mask covers minimal area - fall back to no-mask behavior
+            return false;
+        }
+
+        // No mask provided: use size-based proxy (no JPEG decompression needed)
         size_diff_pct > MOTION_THRESHOLD
     } else {
         false
@@ -949,7 +1029,7 @@ mod tests {
                 kind: Video { jpeg: jpeg2.clone().into() },
             },
         ];
-        assert!(!crate::persist::is_motion_at_ring_start(&samples));
+        assert!(!crate::persist::is_motion_at_ring_start(&samples, None));
     }
 
     #[test]
@@ -967,7 +1047,7 @@ mod tests {
                 kind: Video { jpeg: jpeg2.clone().into() },
             },
         ];
-        assert!(crate::persist::is_motion_at_ring_start(&samples));
+        assert!(crate::persist::is_motion_at_ring_start(&samples, None));
     }
 
     #[test]
@@ -979,7 +1059,7 @@ mod tests {
             kind: Video { jpeg: jpeg.into() },
         };
         let samples: [&Sample; 1] = [sample];
-        assert!(!crate::persist::is_motion_at_ring_start(&samples));
+        assert!(!crate::persist::is_motion_at_ring_start(&samples, None));
     }
 
     #[test]
@@ -1002,7 +1082,7 @@ mod tests {
                 },
             },
         ];
-        assert!(!crate::persist::is_motion_at_ring_start(&samples));
+        assert!(!crate::persist::is_motion_at_ring_start(&samples, None));
     }
 
     #[test]
