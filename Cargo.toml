@@ -45,6 +45,7 @@ zstd = "0.14"
 tempfile = "3"
 
 [package.metadata.deb]
+depends = "$auto, ffmpeg"
 maintainer-scripts = "debian/"
 systemd-units = { enable = false }
 assets = [
