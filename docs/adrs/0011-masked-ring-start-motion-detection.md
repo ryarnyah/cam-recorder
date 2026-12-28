@@ -27,9 +27,11 @@ not a wall-clock requirement on the oldest two frames.
 - `src/motion.rs` owns detection:
   - `MotionMaskPattern` (`full`, `center`, `lower_third`), configurable via
     `capture.movement_mask`, compiled to a 1-bit-per-pixel mask by `generate_motion_mask()`.
-  - `masked_rgb_diff_pct()` / `masked_frame_diff_pct()` compare decoded RGB frames and compute the
-    percentage of *masked* pixels whose channels differ by more than `PIXEL_DIFF_TOLERANCE` (20),
-    ignoring changes outside the ROI.
+  - `masked_rgb_diff_pct()` / `masked_frame_diff_pct()` compare decoded RGB frames, subtract the
+    mean signed per-channel shift over monitored pixels to cancel uniform auto-exposure/brightness
+    changes, and compute the percentage of *masked* pixels whose remaining deviation exceeds
+    `PIXEL_DIFF_TOLERANCE` (20), ignoring changes outside the ROI. A spatially uniform change
+    across the entire monitored region is indistinguishable from an exposure shift and is ignored.
   - `motion_at_ring_start()` collapses runs of identical JPEGs (static scene fast path) and
     compares every remaining distinct frame within the first `movement_window_secs` of ring time
     against the oldest frame *and* against its predecessor. Comparing consecutive frames catches
@@ -38,8 +40,10 @@ not a wall-clock requirement on the oldest two frames.
     part of the ring. Undecodable frames are skipped instead of using a JPEG-size proxy.
   - `capture.movement_pixel_tolerance` (default 20) sets the per-channel RGB difference above
     which a pixel counts as changed, allowing sensitivity tuning for small or distant subjects.
-  - `MotionDetector` triggers once per motion episode and re-arms only after the ring-start window
-    becomes calm again.
+  - `MotionDetector` triggers once per motion episode. It re-arms when the ring-start window
+    becomes calm, or as soon as the ring start passes the timestamp of the frame that caused the
+    last trigger — so overlapping motion events cannot leave it permanently disarmed. A short
+    lockout of roughly `movement_window_secs` between triggers remains by design.
 - A dedicated OS thread polls `RingBuffer::oldest_video_frames_in_window()` every 200 ms and calls
   `PersistManager::request_motion_export()`, which queues a job with no time window so
   `export_ring()` saves the complete ring (oldest through newest sample). Keeping JPEG decoding
@@ -58,11 +62,13 @@ not a wall-clock requirement on the oldest two frames.
   includes up to 5 s before the movement and ~25 s after it. Setting it smaller aligns the
   trigger closer to the oldest edge and captures more of the following N seconds.
 - Manual `POST /api/persist` jobs with `duration_secs` continue to export only the last N seconds.
-- `MotionDetector` caches block-averaged thumbnails (at most 120 px per side) keyed by timestamp
-  and JPEG hash, so each frame in the window is decoded only once instead of on every 200 ms tick.
-  Every distinct frame in the window is inspected — stride subsampling was removed because it
-  missed one-frame transients common in real, slightly noisy camera streams. A completely static
-  scene costs zero JPEG decodes (identical JPEG payloads are skipped before decoding).
+- `MotionDetector` caches block-averaged thumbnails (at most 120 px per side) keyed by timestamp,
+  `Bytes` identity, length and a short head/tail fingerprint, so each frame in the window is
+  decoded only once instead of on every 200 ms tick. Checks are skipped entirely when the
+  ring-start window is unchanged. Every distinct frame in the window is inspected — stride
+  subsampling was removed because it missed one-frame transients common in real, slightly noisy
+  camera streams. A completely static scene costs zero JPEG decodes (identical JPEG payloads are
+  skipped before decoding).
 - Unit tests cover mask generation, ROI masking, threshold and tolerance sensitivity, ring-start
   selection, simulated walking events followed by stillness, one-frame transient crossings that
   return to baseline, and re-arming. Integration tests verify that a trigger produces a recording

@@ -663,7 +663,7 @@ async fn masked_motion_at_ring_start_exports_complete_ring() {
     let ring = Arc::new(RingBuffer::new(1000, 16 * 1024 * 1024, false));
     let base = jpeg_with_rect(w, h, 0, 0, 0, 0);
     let outside_roi = jpeg_with_rect(w, h, 0, 0, w, 10); // above Center ROI
-    let inside_roi = jpeg_with_rect(w, h, 10, 15, 70, 45);
+    let inside_roi = jpeg_with_rect(w, h, 20, 15, 50, 40); // localized inside Center ROI
 
     let start = now_ms();
     // Oldest pair (F0, F1) changes only outside the Center ROI.
@@ -878,7 +878,7 @@ async fn transient_walk_by_saves_complete_ring_with_following_footage() {
         .unwrap();
 
     let calm = jpeg_with_rect(w, h, 0, 0, 0, 0);
-    let in_front = jpeg_with_rect(w, h, 0, 0, w, h);
+    let in_front = jpeg_with_rect(w, h, 0, 0, 50, 40); // localized walk-by
     let mut trigger = None;
     for step in 0..160i64 {
         let ts = step * 66;
