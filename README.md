@@ -17,6 +17,8 @@ through an authenticated HTTPS web interface.
   memory budget (`max_bytes`). Limits can be adjusted at runtime from the web UI.
 - **On-demand persistence**: exports the last N seconds (or the whole ring) to an MP4/MKV/WebM
   file using ffmpeg, with correct VFR frame timing, gap-padded WAV audio, and a JSON sidecar.
+  With `burn_timestamp = true` the capture date/time (system local time) is burned into every
+  exported frame via ffmpeg's `drawtext`.
   Exports run asynchronously without interrupting capture. Recordings can be deleted individually
   or all at once from the web UI, and expire automatically after a configurable retention period.
 - **Motion detection**: scans every distinct frame in the first `movement_window_secs` of ring

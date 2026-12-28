@@ -54,6 +54,12 @@ container = "mp4"                # mp4 | mkv | webm
 video_encoder = "libx264"        # libx264 (mp4/mkv) | copy | libvpx / libvpx-vp9 (webm)
 audio_encoder = "aac"            # aac (mp4/mkv) | libopus (webm/mkv) | none
 ffmpeg = "ffmpeg"
+# Burn the capture date and time (system local time) into every exported frame.
+# Requires a re-encoding video_encoder (not "copy") and a font for ffmpeg's drawtext;
+# if the overlay fails, the export still succeeds without it.
+burn_timestamp = false
+# Font file for the burned-in timestamp (TTF/OTF/TTC). Unset uses fontconfig's "Sans".
+# timestamp_font = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
 # Automatically delete persisted recordings older than this many seconds (604800 = 7 days).
 # Unset or 0 keeps recordings forever; can also be changed live from the web UI.
 # retention_secs = 604800

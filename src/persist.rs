@@ -523,13 +523,30 @@ impl PersistManager {
             if has_audio { Some(&audio_wav) } else { None },
             &out_path,
             (video_end - video_start).max(100) as f64 / 1000.0 + 0.1,
+            video_start,
+            self.storage.burn_timestamp,
         );
-        let mut cmd = tokio::process::Command::new(&self.storage.ffmpeg);
-        cmd.args(&args).kill_on_drop(true);
-        let output = tokio::time::timeout(Duration::from_secs(FFMPEG_TIMEOUT_SECS), cmd.output())
-            .await
-            .context("ffmpeg timed out")?
-            .context("spawning ffmpeg")?;
+        let mut output = run_ffmpeg(&self.storage.ffmpeg, &args).await?;
+        if !output.status.success() && self.storage.burn_timestamp {
+            // No freetype/fontconfig/font on this system: better an unlabelled
+            // recording than a failed export.
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            warn!(
+                job = %job_id,
+                "timestamp overlay failed, retrying without it: {}",
+                stderr.trim().chars().take(300).collect::<String>()
+            );
+            let args = ffmpeg_args(
+                &self.storage,
+                &concat_path,
+                if has_audio { Some(&audio_wav) } else { None },
+                &out_path,
+                (video_end - video_start).max(100) as f64 / 1000.0 + 0.1,
+                video_start,
+                false,
+            );
+            output = run_ffmpeg(&self.storage.ffmpeg, &args).await?;
+        }
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             bail!(
@@ -880,12 +897,44 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (if m <= 2 { y + 1 } else { y }, m as u32, d as u32)
 }
 
+/// Builds the ffmpeg `drawtext` filter that stamps every frame with the wall-clock
+/// time at which it was captured.
+///
+/// The concat playlist starts at pts 0, so the capture time of the first frame
+/// (`start_ts_ms`) is passed as the `localtime` expansion offset; subsequent frames
+/// advance with their pts, which mirrors the real inter-frame deltas of the playlist
+/// (clamped to 5 s by the caller).
+fn drawtext_filter(storage: &StorageConfig, start_ts_ms: i64) -> String {
+    let offset = start_ts_ms.div_euclid(1000);
+    let mut filter = format!(
+        "drawtext=text='%{{pts\\:localtime\\:{offset}}}':\
+         x=w-tw-10:y=h-th-10:fontsize=max(h/24\\,14):fontcolor=white:\
+         box=1:boxcolor=black@0.55:boxborderw=5"
+    );
+    match &storage.timestamp_font {
+        Some(font) => {
+            // Single quotes make ':', ',' and whitespace literal inside the path.
+            let escaped = font
+                .to_string_lossy()
+                .replace('\\', "\\\\")
+                .replace('\'', "\\'");
+            filter.push_str(":fontfile='");
+            filter.push_str(&escaped);
+            filter.push('\'');
+        }
+        None => filter.push_str(":font=Sans"),
+    }
+    filter
+}
+
 fn ffmpeg_args(
     storage: &StorageConfig,
     concat: &Path,
     audio: Option<&Path>,
     output: &Path,
     duration_secs: f64,
+    start_ts_ms: i64,
+    burn_timestamp: bool,
 ) -> Vec<OsString> {
     let mut args: Vec<OsString> = vec![
         "-hide_banner".into(),
@@ -903,6 +952,10 @@ fn ffmpeg_args(
     if let Some(audio) = audio {
         args.push("-i".into());
         args.push(audio.as_os_str().to_os_string());
+    }
+    if burn_timestamp {
+        args.push("-vf".into());
+        args.push(drawtext_filter(storage, start_ts_ms).into());
     }
     args.push("-map".into());
     args.push("0:v:0".into());
@@ -952,6 +1005,16 @@ fn ffmpeg_args(
     }
     args.push(output.as_os_str().to_os_string());
     args
+}
+
+/// Runs ffmpeg with the given arguments, enforcing the export timeout.
+async fn run_ffmpeg(ffmpeg: &Path, args: &[OsString]) -> Result<std::process::Output> {
+    let mut cmd = tokio::process::Command::new(ffmpeg);
+    cmd.args(args).kill_on_drop(true);
+    tokio::time::timeout(Duration::from_secs(FFMPEG_TIMEOUT_SECS), cmd.output())
+        .await
+        .context("ffmpeg timed out")?
+        .context("spawning ffmpeg")
 }
 
 #[cfg(test)]
@@ -1299,6 +1362,151 @@ mod tests {
     fn timestamps() {
         assert_eq!(chrono_stamp(0), "19700101-000000");
         assert_eq!(chrono_stamp(1_700_000_000_000), "20231114-221320");
+    }
+
+    fn ffmpeg_has_drawtext() -> bool {
+        std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-filters"])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).contains(" drawtext"))
+            .unwrap_or(false)
+    }
+
+    fn burn_filter(storage: &StorageConfig, start_ts_ms: i64) -> String {
+        let args = ffmpeg_args(
+            storage,
+            Path::new("/tmp/frames.ffconcat"),
+            None,
+            Path::new("/tmp/out.mp4"),
+            1.0,
+            start_ts_ms,
+            true,
+        );
+        let pos = args.iter().position(|a| a == "-vf").expect("no -vf arg");
+        args[pos + 1].to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn ffmpeg_args_burns_timestamp_overlay() {
+        let storage = StorageConfig {
+            burn_timestamp: true,
+            ..Default::default()
+        };
+        let filter = burn_filter(&storage, 1_700_000_000_000);
+        assert!(
+            filter.starts_with("drawtext=text='%{pts\\:localtime\\:1700000000}'"),
+            "{filter}"
+        );
+        assert!(filter.contains("font=Sans"), "{filter}");
+
+        // Disabled: no filter is passed to ffmpeg at all.
+        let args = ffmpeg_args(
+            &storage,
+            Path::new("/tmp/frames.ffconcat"),
+            None,
+            Path::new("/tmp/out.mp4"),
+            1.0,
+            0,
+            false,
+        );
+        assert!(!args.iter().any(|a| a == "-vf"), "{args:?}");
+
+        // A custom font path is single-quoted so ':' and ',' stay literal.
+        let storage = StorageConfig {
+            burn_timestamp: true,
+            timestamp_font: Some("/opt/fonts/my font's.ttf".into()),
+            ..Default::default()
+        };
+        let filter = burn_filter(&storage, 0);
+        assert!(
+            filter.ends_with(":fontfile='/opt/fonts/my font\\'s.ttf'"),
+            "{filter}"
+        );
+    }
+
+    #[tokio::test]
+    async fn export_burns_timestamp_into_frames() {
+        if !ffmpeg_has_drawtext() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let storage = StorageConfig {
+            dir: dir.path().join("recordings"),
+            container: "mp4".into(),
+            video_encoder: "libx264".into(),
+            audio_encoder: "none".into(),
+            ffmpeg: "ffmpeg".into(),
+            burn_timestamp: true,
+            ..Default::default()
+        };
+        let ring = Arc::new(RingBuffer::new(30_000, 16 * 1024 * 1024, false));
+        let start = now_ms();
+        for i in 0i64..5 {
+            // Flat background: only the burned-in overlay adds white pixels.
+            let img = image::RgbImage::from_pixel(320, 240, image::Rgb([40, 90, 180]));
+            let mut jpeg = Vec::new();
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 80)
+                .encode_image(&img)
+                .unwrap();
+            ring.push(Sample {
+                ts_ms: start + i * 100,
+                kind: SampleKind::Video {
+                    jpeg: bytes::Bytes::from(jpeg),
+                },
+            });
+        }
+        let mgr = PersistManager::new(ring, storage.clone(), 16_000, 1)
+            .await
+            .unwrap();
+        let job = mgr.request(None, Some("test".into())).await.unwrap();
+
+        let mut done = None;
+        for _ in 0..120 {
+            let (jobs, _) = mgr.status().await;
+            if let Some(j) = jobs.iter().find(|j| j.id == job.id)
+                && (j.status == JobStatus::Done || j.status == JobStatus::Failed)
+            {
+                done = Some(j.clone());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let done = done.expect("export job did not finish");
+        assert_eq!(done.status, JobStatus::Done, "job failed: {:?}", done.error);
+        let mp4 = storage.dir.join(done.filename.unwrap());
+
+        // Decode the first frame as raw RGB and look for white text pixels in the
+        // bottom-right corner where the timestamp is drawn.
+        let raw = dir.path().join("frame.rgb");
+        let out = std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-i"])
+            .arg(&mp4)
+            .args([
+                "-frames:v",
+                "1",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "rgb24",
+                "-y",
+            ])
+            .arg(&raw)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "frame extraction failed");
+        let rgb = std::fs::read(&raw).unwrap();
+        let (w, h) = (320usize, 240usize);
+        assert_eq!(rgb.len(), w * h * 3);
+        let mut white = 0usize;
+        for y in h - 40..h {
+            for x in w.saturating_sub(220)..w {
+                let p = &rgb[(y * w + x) * 3..(y * w + x) * 3 + 3];
+                if p[0] > 170 && p[1] > 170 && p[2] > 170 {
+                    white += 1;
+                }
+            }
+        }
+        assert!(white > 10, "no burned-in timestamp pixels found ({white})");
     }
 
     fn write_fake_recording(dir: &Path, name: &str, created_at_ms: i64) {

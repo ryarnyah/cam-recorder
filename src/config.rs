@@ -112,6 +112,12 @@ pub struct StorageConfig {
     /// Automatically delete persisted recordings older than this many seconds.
     /// None or 0 keeps recordings forever.
     pub retention_secs: Option<u64>,
+    /// Burn the capture date and time (system local time) into every exported frame.
+    /// Requires a re-encoding video encoder (not "copy") and a font for drawtext.
+    pub burn_timestamp: bool,
+    /// TTF/OTF/TTC font file used for the burned-in timestamp.
+    /// None uses the system default via fontconfig ("Sans").
+    pub timestamp_font: Option<PathBuf>,
 }
 
 impl Default for CaptureConfig {
@@ -172,6 +178,8 @@ impl Default for StorageConfig {
             audio_encoder: "aac".to_string(),
             ffmpeg: PathBuf::from("ffmpeg"),
             retention_secs: None,
+            burn_timestamp: false,
+            timestamp_font: None,
         }
     }
 }
@@ -311,6 +319,16 @@ impl Config {
         }
         if self.storage.container == "mp4" && self.storage.audio_encoder == "libopus" {
             bail!("mp4 does not support 'libopus'; use 'aac'");
+        }
+        if self.storage.burn_timestamp && self.storage.video_encoder == "copy" {
+            bail!(
+                "storage.burn_timestamp requires re-encoding; storage.video_encoder must not be 'copy'"
+            );
+        }
+        if let Some(font) = &self.storage.timestamp_font
+            && !font.is_file()
+        {
+            bail!("storage.timestamp_font does not exist: {}", font.display());
         }
         if self
             .storage
