@@ -180,6 +180,31 @@ impl RingBuffer {
         }
         out
     }
+
+    /// Returns video samples from the start of the ring within `window_ms` of the oldest
+    /// *video* frame (always at least the oldest two if present), capped at `max_frames`.
+    /// Anchoring on the first video frame avoids skew when an audio chunk is older.
+    pub fn oldest_video_frames_in_window(&self, window_ms: i64, max_frames: usize) -> Vec<Sample> {
+        if max_frames == 0 {
+            return Vec::new();
+        }
+        let inner = self.inner.lock().unwrap();
+        let mut out = Vec::new();
+        let mut end_ts = 0i64;
+        for s in inner
+            .samples
+            .iter()
+            .filter(|s| matches!(s.kind, SampleKind::Video { .. }))
+        {
+            if out.is_empty() {
+                end_ts = s.ts_ms.saturating_add(window_ms.max(0));
+            } else if out.len() >= max_frames || (out.len() >= 2 && s.ts_ms > end_ts) {
+                break;
+            }
+            out.push(s.clone());
+        }
+        out
+    }
 }
 
 impl RingInner {
@@ -296,6 +321,23 @@ mod tests {
         assert_eq!(stats.max_bytes, 100);
         assert!(stats.duration_ms <= 300);
         assert!(stats.bytes <= 100);
+    }
+
+    #[test]
+    fn oldest_video_frames_in_window_anchors_on_oldest_video_frame() {
+        let ring = RingBuffer::new(10_000, 100_000, true);
+        ring.push(audio(990, 10)); // audio chunk slightly older than the first video frame
+        for ts in [1_000, 1_100, 1_200, 2_000] {
+            ring.push(video(ts, 10));
+        }
+        let frames = ring.oldest_video_frames_in_window(500, 100);
+        assert_eq!(
+            frames.iter().map(|s| s.ts_ms).collect::<Vec<_>>(),
+            vec![1_000, 1_100, 1_200]
+        );
+        // Zero-length window still returns the oldest pair.
+        let pair = ring.oldest_video_frames_in_window(0, 100);
+        assert_eq!(pair.len(), 2);
     }
 
     #[test]

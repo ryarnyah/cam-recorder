@@ -48,7 +48,7 @@ pub struct CaptureConfig {
     /// How much frame change triggers motion detection.
     pub movement_threshold: u8,
     /// Movement detection window (seconds).
-    /// How long of sustained motion before export triggers.
+    /// Span of ring time at the oldest edge to inspect for change.
     pub movement_window_secs: u64,
     /// Region of interest monitored for motion ("full", "center", "lower_third").
     #[serde(default)]
@@ -239,6 +239,9 @@ impl Config {
         }
         if !(10..=1000).contains(&self.capture.audio_chunk_ms) {
             bail!("capture.audio_chunk_ms must be between 10 and 1000");
+        }
+        if self.capture.movement_threshold > 100 {
+            bail!("capture.movement_threshold must be between 0 and 100");
         }
 
         if !(1..=3600).contains(&self.ring.duration_secs) {

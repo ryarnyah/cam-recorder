@@ -156,6 +156,8 @@ let auth = Arc::new(Auth::new(&cfg.web)?);
 
     // Watches the oldest frames of the ring (not the newest) so a trigger means the ring
     // already holds the motion plus the following `ring.duration_secs` of footage.
+    // Runs on a dedicated OS thread: JPEG decoding and pixel comparison are CPU-bound and
+    // must never block a Tokio worker serving the HTTPS UI.
     if cfg.capture.movement_detection {
         let mut detector = motion::MotionDetector::new(&cfg.capture);
         info!(
@@ -168,27 +170,26 @@ let auth = Arc::new(Auth::new(&cfg.web)?);
         let motion_ring = ring.clone();
         let motion_persist = persist.clone();
         let motion_stop = stop.clone();
-        tokio::spawn(async move {
-            let mut tick = tokio::time::interval(Duration::from_millis(
-                motion::MONITOR_INTERVAL_MS,
-            ));
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                tick.tick().await;
-                if motion_stop.load(Ordering::Relaxed) {
-                    break;
-                }
-                if detector.check_ring(&motion_ring) {
-                    match motion_persist.request_motion_export().await {
-                        Ok(job) => info!(
-                            job = %job.id,
-                            "sustained motion at ring start: saving complete ring"
-                        ),
-                        Err(e) => warn!("motion-triggered export failed: {:#}", e),
+        let runtime = tokio::runtime::Handle::current();
+        std::thread::Builder::new()
+            .name("motion-detector".into())
+            .spawn(move || {
+                loop {
+                    if motion_stop.load(Ordering::Relaxed) {
+                        break;
                     }
+                    if detector.check_ring(&motion_ring) {
+                        match runtime.block_on(motion_persist.request_motion_export()) {
+                            Ok(job) => info!(
+                                job = %job.id,
+                                "motion at ring start: saving complete ring"
+                            ),
+                            Err(e) => warn!("motion-triggered export failed: {:#}", e),
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(motion::MONITOR_INTERVAL_MS));
                 }
-            }
-        });
+            })?;
     }
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);

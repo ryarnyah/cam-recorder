@@ -6,6 +6,10 @@
 //! ring — at which point the ring already holds the event followed by up to `ring.duration_secs`
 //! of footage, so the trigger exports the complete ring.
 
+use std::collections::{HashMap, VecDeque};
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+
 use image::RgbImage;
 
 use crate::config::CaptureConfig;
@@ -24,11 +28,15 @@ pub const PIXEL_DIFF_TOLERANCE: u8 = 20;
 /// How often the monitor checks the oldest ring frames.
 pub const MONITOR_INTERVAL_MS: u64 = 200;
 
-/// Maximum number of distinct frames decoded from the ring-start window per check.
-const MAX_DECODED_FRAMES: usize = 24;
+/// Maximum width/height of the downsampled comparison image used for detection.
+/// Block-averaging suppresses JPEG noise and makes scanning every frame in the window cheap.
+const DETECTOR_MAX_DIM: u32 = 120;
 
-/// Maximum number of oldest video frames fetched for one check.
-const MAX_RING_START_FRAMES: usize = 256;
+/// Maximum number of thumbnails kept in the detector's decode cache.
+const MAX_CACHE_FRAMES: usize = 1024;
+
+/// Maximum number of oldest video frames fetched for one check (covers 120 fps * 5 s).
+const MAX_RING_START_FRAMES: usize = 1024;
 
 /// Region of interest monitored by the motion mask.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -53,7 +61,9 @@ pub fn generate_motion_mask(pattern: MotionMaskPattern, width: u32, height: u32)
         MotionMaskPattern::Full => {
             mask.fill(0xFF);
             // Clear trailing bits beyond the last pixel.
-            if total_pixels % 8 != 0 && let Some(last) = mask.last_mut() {
+            if total_pixels % 8 != 0
+                && let Some(last) = mask.last_mut()
+            {
                 *last = 0xFF << (8 - (total_pixels % 8));
             }
         }
@@ -133,21 +143,32 @@ pub fn masked_rgb_diff_pct(
 
     let prev_raw = prev.as_raw();
     let curr_raw = curr.as_raw();
+    let mask_len = mask.len();
     let mut monitored = 0usize;
     let mut changed = 0usize;
+
+    // Walk the mask bit cursor across each row instead of recomputing x/y -> bit index
+    // and doing a bounds-checked lookup for every pixel.
     for y in 0..height {
+        let row_start = (y as usize) * (width as usize);
+        let mut byte_idx = row_start / 8;
+        let mut shift = 7 - (row_start % 8);
         for x in 0..width {
-            if !mask_bit(mask, x, y, width) {
-                continue;
+            if byte_idx < mask_len && mask[byte_idx] & (1 << shift) != 0 {
+                monitored += 1;
+                let idx = (row_start + x as usize) * 3;
+                let dr = prev_raw[idx].abs_diff(curr_raw[idx]);
+                let dg = prev_raw[idx + 1].abs_diff(curr_raw[idx + 1]);
+                let db = prev_raw[idx + 2].abs_diff(curr_raw[idx + 2]);
+                if dr > tolerance || dg > tolerance || db > tolerance {
+                    changed += 1;
+                }
             }
-            monitored += 1;
-            let idx = ((y as usize) * (width as usize) + (x as usize)) * 3;
-            let diff = (0..3)
-                .map(|c| prev_raw[idx + c].abs_diff(curr_raw[idx + c]))
-                .max()
-                .unwrap_or(0);
-            if diff > tolerance {
-                changed += 1;
+            if shift == 0 {
+                shift = 7;
+                byte_idx += 1;
+            } else {
+                shift -= 1;
             }
         }
     }
@@ -169,6 +190,116 @@ pub fn masked_frame_diff_pct(
     let prev = image::load_from_memory(prev_jpeg).ok()?.into_rgb8();
     let curr = image::load_from_memory(curr_jpeg).ok()?.into_rgb8();
     masked_rgb_diff_pct(&prev, &curr, mask, pattern, tolerance)
+}
+
+/// Downsamples an RGB frame by block-averaging so that both sides are at most `max_dim`.
+/// Returns `None` when the frame is already small enough to compare at full resolution.
+fn downsample_rgb(img: &RgbImage, max_dim: u32) -> Option<RgbImage> {
+    let (w, h) = img.dimensions();
+    let block = w.max(h).div_ceil(max_dim);
+    if block <= 1 {
+        return None;
+    }
+    let dw = w.div_ceil(block);
+    let dh = h.div_ceil(block);
+    let src = img.as_raw();
+    let mut dst = vec![0u8; (dw as usize) * (dh as usize) * 3];
+    for dy in 0..dh {
+        let y0 = dy * block;
+        let y1 = (y0 + block).min(h);
+        for dx in 0..dw {
+            let x0 = dx * block;
+            let x1 = (x0 + block).min(w);
+            let mut sum = [0u32; 3];
+            let mut count = 0u32;
+            for y in y0..y1 {
+                let row = (y as usize) * (w as usize) * 3;
+                for x in x0..x1 {
+                    let i = row + (x as usize) * 3;
+                    sum[0] += src[i] as u32;
+                    sum[1] += src[i + 1] as u32;
+                    sum[2] += src[i + 2] as u32;
+                    count += 1;
+                }
+            }
+            let o = ((dy as usize) * (dw as usize) + (dx as usize)) * 3;
+            for c in 0..3 {
+                dst[o + c] = (sum[c] / count) as u8;
+            }
+        }
+    }
+    Some(RgbImage::from_raw(dw, dh, dst).expect("downsampled dimensions match buffer"))
+}
+
+/// Decodes a JPEG and downsamples large frames. Returns the comparison image and the
+/// original dimensions so an explicit full-resolution mask can be projected onto it.
+fn decode_thumbnail(jpeg: &[u8]) -> Option<(RgbImage, u32, u32)> {
+    let img = image::load_from_memory(jpeg).ok()?.into_rgb8();
+    let (orig_w, orig_h) = img.dimensions();
+    let thumb = downsample_rgb(&img, DETECTOR_MAX_DIM).unwrap_or(img);
+    Some((thumb, orig_w, orig_h))
+}
+
+/// Maps an explicit full-resolution bitmask onto a downsampled frame by taking the center
+/// source pixel of each block.
+fn project_mask(mask: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
+    let block_x = src_w.div_ceil(dst_w);
+    let block_y = src_h.div_ceil(dst_h);
+    let mut out = vec![0u8; (dst_w as usize).saturating_mul(dst_h as usize).div_ceil(8)];
+    for dy in 0..dst_h {
+        for dx in 0..dst_w {
+            let sx = (dx * block_x + block_x / 2).min(src_w - 1);
+            let sy = (dy * block_y + block_y / 2).min(src_h - 1);
+            if mask_bit(mask, sx, sy, src_w) {
+                set_mask_bit(&mut out, dx, dy, dst_w);
+            }
+        }
+    }
+    out
+}
+
+/// Resolves the mask used for comparing downsampled frames. Returns `None` for an invalid
+/// explicit mask (too short to cover the original frame).
+fn build_mask(
+    mask: Option<&[u8]>,
+    pattern: MotionMaskPattern,
+    orig_dims: (u32, u32),
+    thumb_dims: (u32, u32),
+) -> Option<Vec<u8>> {
+    match mask {
+        Some(m) => {
+            let required = (orig_dims.0 as usize)
+                .saturating_mul(orig_dims.1 as usize)
+                .div_ceil(8);
+            if m.len() < required {
+                return None;
+            }
+            if orig_dims == thumb_dims {
+                Some(m.to_vec())
+            } else {
+                Some(project_mask(
+                    m,
+                    orig_dims.0,
+                    orig_dims.1,
+                    thumb_dims.0,
+                    thumb_dims.1,
+                ))
+            }
+        }
+        None => Some(generate_motion_mask(pattern, thumb_dims.0, thumb_dims.1)),
+    }
+}
+
+/// Returns whether the percentage of changed monitored pixels exceeds `threshold`.
+fn frame_motion(
+    prev: &RgbImage,
+    curr: &RgbImage,
+    mask: Option<&[u8]>,
+    pattern: MotionMaskPattern,
+    threshold: u8,
+    tolerance: u8,
+) -> bool {
+    masked_rgb_diff_pct(prev, curr, mask, pattern, tolerance).unwrap_or(0.0) > threshold as f64
 }
 
 /// Returns the oldest two video samples (in chronological order) from the start of the ring.
@@ -224,8 +355,8 @@ pub fn motion_at_ring_start(
 ///
 /// Identical JPEG payloads are collapsed before decoding, so a static scene costs no JPEG
 /// decodes while a fast transient crossing (person walks past and leaves, returning to the
-/// original scene) is still caught by the consecutive-pair check. At most
-/// [`MAX_DECODED_FRAMES`] distinct frames are decoded per check.
+/// original scene) is still caught by the consecutive-pair check. Every distinct frame in the
+/// window is inspected — no stride subsampling that could skip a one-frame event.
 pub fn motion_at_ring_start_with_tolerance(
     samples: &[&Sample],
     mask: Option<&[u8]>,
@@ -240,83 +371,77 @@ pub fn motion_at_ring_start_with_tolerance(
     let SampleKind::Video { jpeg: first_jpeg } = &first.kind else {
         return false;
     };
-    let Ok(first_img) = image::load_from_memory(first_jpeg).map(|img| img.into_rgb8()) else {
-        // Legacy size-based fallback for undecodable payloads when monitoring the full frame.
-        // ROI masks always require real pixel data and never use this fallback.
-        if mask.is_none() && pattern == MotionMaskPattern::Full {
-            let second_jpeg = match &samples
-                .iter()
-                .copied()
-                .find(|s| matches!(s.kind, SampleKind::Video { .. }) && s.ts_ms > first.ts_ms)
-                .or_else(|| oldest_video_pair(samples).map(|(_, s)| s))
-                .map(|s| &s.kind)
-            {
-                Some(SampleKind::Video { jpeg }) => jpeg,
-                _ => return false,
-            };
-            let size_diff = first_jpeg.len().abs_diff(second_jpeg.len());
-            return size_diff as f64 / 1024.0 > threshold as f64;
-        }
-        return false;
-    };
 
     let end_ts = first.ts_ms.saturating_add(window_ms.max(0));
-    let mut within: Vec<&Sample> = samples
+    let within: Vec<&Sample> = samples
         .iter()
         .copied()
         .filter(|s| matches!(s.kind, SampleKind::Video { .. }) && s.ts_ms > first.ts_ms)
         .take_while(|s| s.ts_ms <= end_ts)
         .collect();
     // With too-short inputs (e.g. just two frames), still compare the oldest pair.
-    if within.is_empty() {
+    let within = if within.is_empty() {
         let Some((_, second)) = oldest_video_pair(samples) else {
             return false;
         };
-        within.push(second);
-    }
+        vec![second]
+    } else {
+        within
+    };
 
     // Collapse runs of identical JPEGs (static camera) so every real change is a candidate.
-    let mut distinct: Vec<&Sample> = Vec::new();
-    let mut prev_jpeg = first_jpeg;
+    let mut distinct: Vec<&[u8]> = Vec::new();
+    let mut prev_jpeg = first_jpeg.as_ref();
     for sample in &within {
         let SampleKind::Video { jpeg } = &sample.kind else {
             continue;
         };
-        if jpeg != prev_jpeg {
-            distinct.push(sample);
-            prev_jpeg = jpeg;
+        if jpeg.as_ref() != prev_jpeg {
+            distinct.push(jpeg.as_ref());
+            prev_jpeg = jpeg.as_ref();
         }
-    }
-    if distinct.len() > MAX_DECODED_FRAMES {
-        let stride = distinct.len().div_ceil(MAX_DECODED_FRAMES);
-        let mut sampled: Vec<&Sample> = distinct.iter().copied().step_by(stride).collect();
-        let last = *distinct.last().unwrap();
-        if !sampled.last().is_some_and(|s| std::ptr::eq(*s, last)) {
-            sampled.push(last);
-        }
-        distinct = sampled;
     }
 
-    let mut decoded: Vec<RgbImage> = Vec::with_capacity(distinct.len());
-    for sample in &distinct {
-        let SampleKind::Video { jpeg } = &sample.kind else {
+    // Use the first decodable frame as the baseline; a single corrupt frame does not
+    // disable detection for the rest of the window.
+    let mut baseline: Option<RgbImage> = None;
+    let mut prev_img: Option<RgbImage> = None;
+    let mut active_mask: Vec<u8> = Vec::new();
+    for jpeg in std::iter::once(first_jpeg.as_ref()).chain(distinct) {
+        let Some((img, orig_w, orig_h)) = decode_thumbnail(jpeg) else {
             continue;
         };
-        let Ok(img) = image::load_from_memory(jpeg).map(|img| img.into_rgb8()) else {
-            continue;
-        };
-        if masked_rgb_diff_pct(&first_img, &img, mask, pattern, tolerance).unwrap_or(0.0)
-            > threshold as f64
-        {
-            return true;
+        if let Some(base) = &baseline {
+            if base.dimensions() != img.dimensions() {
+                continue;
+            }
+            let prev = prev_img.as_ref().expect("baseline implies previous frame");
+            if frame_motion(
+                base,
+                &img,
+                Some(&active_mask),
+                pattern,
+                threshold,
+                tolerance,
+            ) || frame_motion(
+                prev,
+                &img,
+                Some(&active_mask),
+                pattern,
+                threshold,
+                tolerance,
+            ) {
+                return true;
+            }
+            prev_img = Some(img);
+        } else {
+            active_mask = match build_mask(mask, pattern, (orig_w, orig_h), img.dimensions()) {
+                Some(m) => m,
+                None => return false,
+            };
+            baseline = Some(img.clone());
+            prev_img = Some(img);
         }
-        if let Some(prev_img) = decoded.last()
-            && masked_rgb_diff_pct(prev_img, &img, mask, pattern, tolerance).unwrap_or(0.0)
-                > threshold as f64
-        {
-            return true;
-        }
-        decoded.push(img);
     }
     false
 }
@@ -334,6 +459,14 @@ pub struct MotionDetector {
     window_ms: i64,
     pattern: MotionMaskPattern,
     armed: bool,
+    /// Downsampled thumbnails of frames inside the inspected window, keyed by
+    /// `(timestamp, JPEG hash)` so each frame is decoded only once even though the
+    /// same window is re-checked every `MONITOR_INTERVAL_MS`.
+    cache: HashMap<(i64, u64), Arc<RgbImage>>,
+    /// Eviction order for `cache`, oldest first.
+    order: VecDeque<(i64, u64)>,
+    /// Number of JPEG decodes performed since construction.
+    decodes: u64,
 }
 
 impl MotionDetector {
@@ -345,7 +478,98 @@ impl MotionDetector {
             window_ms: cfg.movement_window_secs.saturating_mul(1000) as i64,
             pattern: cfg.movement_mask,
             armed: true,
+            cache: HashMap::new(),
+            order: VecDeque::new(),
+            decodes: 0,
         }
+    }
+
+    fn get_or_decode(&mut self, key: (i64, u64), jpeg: &[u8]) -> Option<Arc<RgbImage>> {
+        if let Some(img) = self.cache.get(&key) {
+            return Some(Arc::clone(img));
+        }
+        let (img, _, _) = decode_thumbnail(jpeg)?;
+        self.decodes += 1;
+        let img = Arc::new(img);
+        self.cache.insert(key, Arc::clone(&img));
+        self.order.push_back(key);
+        Some(img)
+    }
+
+    fn prune_cache(&mut self, oldest_ts_ms: i64) {
+        while self.order.front().is_some_and(|(ts, _)| *ts < oldest_ts_ms) {
+            let key = self.order.pop_front().unwrap();
+            self.cache.remove(&key);
+        }
+        if self.cache.len() > MAX_CACHE_FRAMES {
+            let excess = self.cache.len() - MAX_CACHE_FRAMES;
+            for key in self.order.drain(..excess) {
+                self.cache.remove(&key);
+            }
+        }
+    }
+
+    fn detect_in_frames(&mut self, frames: &[Sample]) -> bool {
+        let Some(first) = frames.first() else {
+            return false;
+        };
+        if frames.len() < 2 {
+            return false;
+        }
+        if !matches!(first.kind, SampleKind::Video { .. }) {
+            return false;
+        }
+
+        self.prune_cache(first.ts_ms);
+
+        // Use the first decodable frame as the baseline so a single corrupt frame does not
+        // disable detection for the rest of the window.
+        let mut baseline: Option<Arc<RgbImage>> = None;
+        let mut prev_img: Option<Arc<RgbImage>> = None;
+        let mut prev_jpeg: &[u8] = &[];
+        let mut active_mask: Vec<u8> = Vec::new();
+        for sample in frames {
+            let SampleKind::Video { jpeg } = &sample.kind else {
+                continue;
+            };
+            if jpeg.as_ref() == prev_jpeg {
+                continue;
+            }
+            prev_jpeg = jpeg.as_ref();
+            let key = (sample.ts_ms, jpeg_hash(jpeg));
+            let Some(img) = self.get_or_decode(key, jpeg) else {
+                continue;
+            };
+            if let Some(base) = &baseline {
+                if img.dimensions() != base.dimensions() {
+                    continue;
+                }
+                let prev = prev_img.as_ref().expect("baseline implies previous frame");
+                if frame_motion(
+                    base,
+                    &img,
+                    Some(&active_mask),
+                    self.pattern,
+                    self.threshold,
+                    self.tolerance,
+                ) || frame_motion(
+                    prev,
+                    &img,
+                    Some(&active_mask),
+                    self.pattern,
+                    self.threshold,
+                    self.tolerance,
+                ) {
+                    return true;
+                }
+                prev_img = Some(img);
+            } else {
+                active_mask = generate_motion_mask(self.pattern, img.width(), img.height());
+                baseline = Some(Arc::clone(&img));
+                prev_img = Some(img);
+            }
+        }
+        false
     }
 
     /// Checks the start of the ring; returns `true` when a complete-ring export should fire.
@@ -353,22 +577,8 @@ impl MotionDetector {
         if !self.enabled {
             return false;
         }
-        let Some(oldest) = ring.stats().oldest_ts_ms else {
-            return false;
-        };
-        let frames = ring.oldest_video_frames_until(
-            oldest.saturating_add(self.window_ms),
-            MAX_RING_START_FRAMES,
-        );
-        let refs: Vec<&Sample> = frames.iter().collect();
-        let detected = motion_at_ring_start_with_tolerance(
-            &refs,
-            None,
-            self.pattern,
-            self.threshold,
-            self.window_ms,
-            self.tolerance,
-        );
+        let frames = ring.oldest_video_frames_in_window(self.window_ms, MAX_RING_START_FRAMES);
+        let detected = self.detect_in_frames(&frames);
 
         if !detected {
             self.armed = true;
@@ -385,6 +595,22 @@ impl MotionDetector {
     pub fn check_ring(&mut self, ring: &RingBuffer) -> bool {
         self.check_ring_at(ring, now_ms())
     }
+
+    #[cfg(test)]
+    pub(crate) fn decodes(&self) -> u64 {
+        self.decodes
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cache_len(&self) -> usize {
+        self.cache.len()
+    }
+}
+
+fn jpeg_hash(jpeg: &[u8]) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    jpeg.hash(&mut hasher);
+    hasher.finish()
 }
 
 #[cfg(test)]
@@ -437,6 +663,20 @@ mod tests {
     }
 
     #[test]
+    fn non_byte_aligned_width_mask_is_exact() {
+        let (w, h) = (13u32, 11u32);
+        let full = generate_motion_mask(MotionMaskPattern::Full, w, h);
+        assert_eq!(mask_bit_count(&full), (w * h) as usize);
+        assert!(mask_bit(&full, w - 1, h - 1, w));
+        assert_eq!(full.last().unwrap() & 1, 0); // trailing padding bit stays clear
+
+        let lower = generate_motion_mask(MotionMaskPattern::LowerThird, w, h);
+        assert_eq!(mask_bit_count(&lower), (w * (h / 3)) as usize);
+        assert!(!mask_bit(&lower, 0, h - h / 3 - 1, w));
+        assert!(mask_bit(&lower, w - 1, h - 1, w));
+    }
+
+    #[test]
     fn full_mask_detects_changes_anywhere() {
         let base = jpeg_with_rect(0, 0, 0, 0);
         let corner = jpeg_with_rect(0, 0, 20, 15);
@@ -456,9 +696,14 @@ mod tests {
                 .unwrap();
         assert_eq!(pct_top, 0.0, "top-of-frame change must be masked out");
 
-        let pct_bottom =
-            masked_frame_diff_pct(&base, &bottom, Some(&lower), MotionMaskPattern::LowerThird, 20)
-                .unwrap();
+        let pct_bottom = masked_frame_diff_pct(
+            &base,
+            &bottom,
+            Some(&lower),
+            MotionMaskPattern::LowerThird,
+            20,
+        )
+        .unwrap();
         assert!(pct_bottom > 30.0, "bottom-of-frame change must be detected");
 
         let center = generate_motion_mask(MotionMaskPattern::Center, W, H);
@@ -530,7 +775,12 @@ mod tests {
                 compressed: false,
             },
         };
-        let samples = [audio.clone(), video(0, base.clone()), audio, video(100, moved)];
+        let samples = [
+            audio.clone(),
+            video(0, base.clone()),
+            audio,
+            video(100, moved),
+        ];
         let refs: Vec<&Sample> = samples.iter().collect();
         assert!(is_motion_at_ring_start(&refs, None));
 
@@ -538,7 +788,10 @@ mod tests {
         let refs: Vec<&Sample> = single.iter().collect();
         assert!(!is_motion_at_ring_start(&refs, None));
 
-        let invalid = [video(0, Bytes::from_static(&[0xFF; 1024])), video(100, base)];
+        let invalid = [
+            video(0, Bytes::from_static(&[0xFF; 1024])),
+            video(100, base),
+        ];
         let refs: Vec<&Sample> = invalid.iter().collect();
         assert!(!is_motion_at_ring_start(&refs, None));
     }
@@ -665,7 +918,14 @@ mod tests {
         let calm = jpeg_with_rect(0, 0, 0, 0);
         let top = jpeg_with_rect(0, 0, 40, 7);
         for step in 0..100i64 {
-            ring.push(video(step * 66, if step % 2 == 0 { calm.clone() } else { top.clone() }));
+            ring.push(video(
+                step * 66,
+                if step % 2 == 0 {
+                    calm.clone()
+                } else {
+                    top.clone()
+                },
+            ));
         }
         let mut detector = MotionDetector::new(&cfg);
         for step in 0..100i64 {
@@ -680,7 +940,8 @@ mod tests {
         let big = jpeg_with_rect(0, 0, 20, 20); // ~33% of the frame
         let pct_small =
             masked_frame_diff_pct(&base, &small, None, MotionMaskPattern::Full, 20).unwrap();
-        let pct_big = masked_frame_diff_pct(&base, &big, None, MotionMaskPattern::Full, 20).unwrap();
+        let pct_big =
+            masked_frame_diff_pct(&base, &big, None, MotionMaskPattern::Full, 20).unwrap();
         assert!(pct_small > 1.0 && pct_small < 5.0, "small: {pct_small}%");
         assert!(pct_big > 5.0, "big: {pct_big}%");
         assert!(!motion_at_ring_start(
@@ -744,7 +1005,6 @@ mod tests {
             ..Default::default()
         };
         // One 66 ms frame in front of the camera, then back to identical calm scene.
-        // Coarse sampling of the 5 s window would skip this frame entirely.
         let event_start = 10_000i64; // ring is already full when the person walks past
         let (ts, stats) = simulate_transient_crossing(8_000, cfg, event_start, 1)
             .expect("fast walk-by was not detected");
@@ -772,8 +1032,7 @@ mod tests {
         let base_img = image::load_from_memory(&base).unwrap().into_rgb8();
         let subtle_img = image::load_from_memory(&out).unwrap().into_rgb8();
         let pct_default =
-            masked_rgb_diff_pct(&base_img, &subtle_img, None, MotionMaskPattern::Full, 20)
-                .unwrap();
+            masked_rgb_diff_pct(&base_img, &subtle_img, None, MotionMaskPattern::Full, 20).unwrap();
         let pct_low =
             masked_rgb_diff_pct(&base_img, &subtle_img, None, MotionMaskPattern::Full, 5).unwrap();
         assert_eq!(pct_default, 0.0);
@@ -807,5 +1066,180 @@ mod tests {
             5,
             150
         ));
+    }
+
+    fn jpeg_with_rgb(r: u8, g: u8, b: u8) -> Bytes {
+        let img = RgbImage::from_pixel(W, H, image::Rgb([r, g, b]));
+        let mut out = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 95)
+            .encode_image(&img)
+            .unwrap();
+        Bytes::from(out)
+    }
+
+    #[test]
+    fn one_frame_transient_is_not_missed_among_many_distinct_frames() {
+        // Real camera JPEGs are rarely byte-identical, so a 5s window at 15fps holds
+        // ~75 distinct frames. Stride subsampling used to skip short events entirely.
+        let intruder = jpeg_with_rect(0, 0, 40, 30);
+        let mut samples = Vec::new();
+        for step in 0..40i64 {
+            let k = step as u32;
+            let jpeg = if step == 3 {
+                intruder.clone()
+            } else {
+                // Distinct JPEG bytes with sub-tolerance per-channel noise (<= 9).
+                jpeg_with_rgb(10 + (k % 10) as u8, 10 + ((k / 10) % 10) as u8, 10)
+            };
+            samples.push(video(step * 66, jpeg));
+        }
+        let refs: Vec<&Sample> = samples.iter().collect();
+        assert!(
+            motion_at_ring_start(&refs, None, MotionMaskPattern::Full, 5, 5_000),
+            "a single-frame walk-by inside the inspection window must be detected"
+        );
+    }
+
+    #[test]
+    fn detector_decodes_each_frame_only_once() {
+        let cfg = CaptureConfig {
+            movement_detection: true,
+            movement_threshold: 5,
+            movement_window_secs: 5,
+            movement_mask: MotionMaskPattern::Full,
+            ..Default::default()
+        };
+        let mut detector = MotionDetector::new(&cfg);
+        let ring = RingBuffer::new(10_000, 16 * 1024 * 1024, false);
+        // Sub-tolerance brightness noise so every JPEG is distinct but the scene is calm.
+        for step in 0..40i64 {
+            let k = step as u32;
+            ring.push(video(
+                step * 66,
+                jpeg_with_rgb(10 + (k % 10) as u8, 10 + ((k / 10) % 10) as u8, 10),
+            ));
+            detector.check_ring_at(&ring, step * 66);
+        }
+        let decodes_after_fill = detector.decodes();
+        assert!(
+            (25..=40).contains(&decodes_after_fill),
+            "each distinct JPEG is decoded once: {decodes_after_fill}"
+        );
+        assert_eq!(detector.cache_len(), decodes_after_fill as usize);
+        for _ in 0..10 {
+            assert!(!detector.check_ring_at(&ring, 3_000));
+        }
+        assert_eq!(
+            detector.decodes(),
+            decodes_after_fill,
+            "re-checking an unchanged ring must reuse cached thumbnails"
+        );
+    }
+
+    #[test]
+    fn large_frame_downsampling_preserves_roi_and_mask_projection() {
+        let (w, h) = (640u32, 480u32);
+        let mut img = RgbImage::from_pixel(w, h, image::Rgb([10, 10, 10]));
+        // 25% of the frame, inside the LowerThird ROI.
+        for y in 320..440 {
+            for x in 100..540 {
+                img.put_pixel(x, y, image::Rgb([240, 240, 240]));
+            }
+        }
+        let mut out = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 80)
+            .encode_image(&img)
+            .unwrap();
+        let moved = Bytes::from(out);
+        let mut calm_out = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut calm_out, 80)
+            .encode_image(&RgbImage::from_pixel(w, h, image::Rgb([10, 10, 10])))
+            .unwrap();
+        let calm = Bytes::from(calm_out);
+
+        let ring = ring_with_pair(calm.clone(), moved.clone());
+        let cfg = CaptureConfig {
+            movement_detection: true,
+            movement_threshold: 5,
+            movement_window_secs: 5,
+            movement_mask: MotionMaskPattern::LowerThird,
+            ..Default::default()
+        };
+        let mut detector = MotionDetector::new(&cfg);
+        assert!(detector.check_ring_at(&ring, 1_000));
+
+        // Explicit full-resolution mask must also be projected onto downsampled frames.
+        let mask = generate_motion_mask(MotionMaskPattern::LowerThird, w, h);
+        let calm_img = image::load_from_memory(&calm).unwrap().into_rgb8();
+        let moved_img = image::load_from_memory(&moved).unwrap().into_rgb8();
+        let thumb_dims = downsample_rgb(&calm_img, DETECTOR_MAX_DIM)
+            .unwrap()
+            .dimensions();
+        let projected = build_mask(
+            Some(&mask),
+            MotionMaskPattern::LowerThird,
+            (w, h),
+            thumb_dims,
+        )
+        .unwrap();
+        let pct = masked_rgb_diff_pct(
+            &downsample_rgb(&calm_img, DETECTOR_MAX_DIM).unwrap(),
+            &downsample_rgb(&moved_img, DETECTOR_MAX_DIM).unwrap(),
+            Some(&projected),
+            MotionMaskPattern::LowerThird,
+            PIXEL_DIFF_TOLERANCE,
+        )
+        .unwrap();
+        assert!(
+            pct > 5.0,
+            "projected ROI mask should detect motion, got {pct}%"
+        );
+    }
+
+    #[test]
+    fn detector_skips_corrupt_oldest_frame() {
+        let cfg = CaptureConfig {
+            movement_detection: true,
+            movement_threshold: 5,
+            movement_window_secs: 5,
+            movement_mask: MotionMaskPattern::Full,
+            ..Default::default()
+        };
+        let mut detector = MotionDetector::new(&cfg);
+        let ring = RingBuffer::new(10_000, 16 * 1024 * 1024, false);
+        ring.push(video(0, Bytes::from_static(&[0xFF; 1024])));
+        ring.push(video(66, jpeg_with_rect(0, 0, 0, 0)));
+        ring.push(video(132, jpeg_with_rect(0, 0, 40, 30)));
+        assert!(detector.check_ring_at(&ring, 200));
+    }
+
+    #[test]
+    fn high_fps_window_is_not_truncated() {
+        // 120 fps over a 5 s window = 600 frames; previously capped at 256 frames.
+        let ring = RingBuffer::new(10_000, 16 * 1024 * 1024, false);
+        let calm = jpeg_with_rect(0, 0, 0, 0);
+        let intruder = jpeg_with_rect(0, 0, 40, 30);
+        for step in 0..620i64 {
+            ring.push(video(
+                step * 8,
+                if step == 500 {
+                    intruder.clone()
+                } else {
+                    calm.clone()
+                },
+            ));
+        }
+        let cfg = CaptureConfig {
+            movement_detection: true,
+            movement_threshold: 5,
+            movement_window_secs: 5,
+            movement_mask: MotionMaskPattern::Full,
+            ..Default::default()
+        };
+        let mut detector = MotionDetector::new(&cfg);
+        assert!(
+            detector.check_ring_at(&ring, 5_000),
+            "event at 4 s into the 5 s window must be inspected"
+        );
     }
 }

@@ -32,21 +32,21 @@ not a wall-clock requirement on the oldest two frames.
     ignoring changes outside the ROI.
   - `motion_at_ring_start()` collapses runs of identical JPEGs (static scene fast path) and
     compares every remaining distinct frame within the first `movement_window_secs` of ring time
-    against the oldest frame *and* against its predecessor (capped at 24 decoded frames).
-    Comparing consecutive frames catches a quick walk-by that leaves and returns the scene to its
-    original state; comparing against the oldest frame catches movement followed by stillness.
-    Neither check ever inspects the newest part of the ring. A size-based fallback applies only
-    to undecodable payloads with full-frame monitoring.
+    against the oldest frame *and* against its predecessor. Comparing consecutive frames catches
+    a quick walk-by that leaves and returns the scene to its original state; comparing against the
+    oldest frame catches movement followed by stillness. Neither check ever inspects the newest
+    part of the ring. Undecodable frames are skipped instead of using a JPEG-size proxy.
   - `capture.movement_pixel_tolerance` (default 20) sets the per-channel RGB difference above
     which a pixel counts as changed, allowing sensitivity tuning for small or distant subjects.
   - `MotionDetector` triggers once per motion episode and re-arms only after the ring-start window
     becomes calm again.
-- A monitor task polls `RingBuffer::oldest_video_frames_until()` every 200 ms and calls
+- A dedicated OS thread polls `RingBuffer::oldest_video_frames_in_window()` every 200 ms and calls
   `PersistManager::request_motion_export()`, which queues a job with no time window so
-  `export_ring()` saves the complete ring (oldest through newest sample).
+  `export_ring()` saves the complete ring (oldest through newest sample). Keeping JPEG decoding
+  off the Tokio worker threads prevents web requests from stalling during motion checks.
 - The V4L2 capture thread no longer runs its own motion logic; it only captures frames.
-- `RingBuffer::oldest_video_frames_until()` provides O(n) access to the start of the ring without
-  snapshotting the whole buffer.
+- `RingBuffer::oldest_video_frames_in_window()` provides O(n) access to the start of the ring
+  without snapshotting the whole buffer, anchored on the oldest video frame's timestamp.
 
 ## Consequences
 
@@ -58,8 +58,11 @@ not a wall-clock requirement on the oldest two frames.
   includes up to 5 s before the movement and ~25 s after it. Setting it smaller aligns the
   trigger closer to the oldest edge and captures more of the following N seconds.
 - Manual `POST /api/persist` jobs with `duration_secs` continue to export only the last N seconds.
-- Detection decodes at most 25 JPEGs every 200 ms, and zero in a completely static scene (identical
-  JPEG payloads are skipped before decoding).
+- `MotionDetector` caches block-averaged thumbnails (at most 120 px per side) keyed by timestamp
+  and JPEG hash, so each frame in the window is decoded only once instead of on every 200 ms tick.
+  Every distinct frame in the window is inspected — stride subsampling was removed because it
+  missed one-frame transients common in real, slightly noisy camera streams. A completely static
+  scene costs zero JPEG decodes (identical JPEG payloads are skipped before decoding).
 - Unit tests cover mask generation, ROI masking, threshold and tolerance sensitivity, ring-start
   selection, simulated walking events followed by stillness, one-frame transient crossings that
   return to baseline, and re-arming. Integration tests verify that a trigger produces a recording
