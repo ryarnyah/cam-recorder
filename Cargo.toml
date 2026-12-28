@@ -43,3 +43,12 @@ zstd = "0.14"
 
 [dev-dependencies]
 tempfile = "3"
+
+[package.metadata.deb]
+maintainer-scripts = "debian/"
+systemd-units = { enable = false }
+assets = [
+    "$auto",
+    ["config.example.toml", "etc/cam-recorder/config.toml", "644"],
+]
+conf-files = ["/etc/cam-recorder/config.toml"]

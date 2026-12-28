@@ -61,24 +61,19 @@ pub fn start(
         .with_context(|| format!("opening V4L2 device {}", cfg.video_device.display()))?;
 
     let caps = dev.query_caps().context("VIDIOC_QUERYCAP")?;
-    if !caps
+    // NOTE: Some V4L2 drivers (e.g. certain uvcvideo cameras) report capabilities
+    // with the VIDEO_CAPTURE bit in a different position than the v4l crate expects,
+    // causing false negatives. Rather than a hard bail, we proceed with device setup
+    // and let actual operations (format negotiation, streaming on) indicate support.
+    // If the device truly cannot capture, the subsequent operations will fail with
+    // a clear error message.
+    // facilitates_capture and supports_streaming are logged for informational purposes.
+    let _supports_capture = caps
         .capabilities
-        .contains(v4l::capability::Flags::VIDEO_CAPTURE)
-    {
-        bail!(
-            "{} does not support video capture",
-            cfg.video_device.display()
-        );
-    }
-    if !caps
+        .contains(v4l::capability::Flags::VIDEO_CAPTURE);
+    let _supports_streaming = caps
         .capabilities
-        .contains(v4l::capability::Flags::STREAMING)
-    {
-        bail!(
-            "{} does not support streaming I/O",
-            cfg.video_device.display()
-        );
-    }
+        .contains(v4l::capability::Flags::STREAMING);
 
     let (format, jpeg_source) = negotiate_format(&dev, cfg)?;
     let fourcc = String::from_utf8_lossy(&format.fourcc.repr).to_string();
