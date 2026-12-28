@@ -180,10 +180,13 @@ let auth = Arc::new(Auth::new(&cfg.web)?);
                     }
                     if detector.check_ring(&motion_ring) {
                         match runtime.block_on(motion_persist.request_motion_export()) {
-                            Ok(job) => info!(
-                                job = %job.id,
-                                "motion at ring start: saving complete ring"
-                            ),
+                            Ok(job) => {
+                                detector.on_ring_cleared();
+                                info!(
+                                    job = %job.id,
+                                    "motion at ring start: saving complete ring and clearing it"
+                                );
+                            }
                             Err(e) => warn!("motion-triggered export failed: {:#}", e),
                         }
                     }

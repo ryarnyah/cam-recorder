@@ -40,13 +40,14 @@ not a wall-clock requirement on the oldest two frames.
     part of the ring. Undecodable frames are skipped instead of using a JPEG-size proxy.
   - `capture.movement_pixel_tolerance` (default 20) sets the per-channel RGB difference above
     which a pixel counts as changed, allowing sensitivity tuning for small or distant subjects.
-  - `MotionDetector` triggers once per motion episode. It re-arms when the ring-start window
-    becomes calm, or as soon as the ring start passes the timestamp of the frame that caused the
-    last trigger — so overlapping motion events cannot leave it permanently disarmed. A short
-    lockout of roughly `movement_window_secs` between triggers remains by design.
+  - `MotionDetector` triggers once per motion episode. After a trigger it stays disarmed until
+    at least 1 s of uninterrupted calm has elapsed, so continuing movement cannot produce
+    repeated exports.
 - A dedicated OS thread polls `RingBuffer::oldest_video_frames_in_window()` every 200 ms and calls
-  `PersistManager::request_motion_export()`, which queues a job with no time window so
-  `export_ring()` saves the complete ring (oldest through newest sample). Keeping JPEG decoding
+  `PersistManager::request_motion_export()`, which atomically drains the ring into a frozen
+  snapshot for the job and clears the live ring. This saves the complete triggering footage
+  (oldest through newest sample) and guarantees one movement produces one export even while
+  ffmpeg renders asynchronously; capture continues into a fresh ring. Keeping JPEG decoding
   off the Tokio worker threads prevents web requests from stalling during motion checks.
 - The V4L2 capture thread no longer runs its own motion logic; it only captures frames.
 - `RingBuffer::oldest_video_frames_in_window()` provides O(n) access to the start of the ring
@@ -61,7 +62,8 @@ not a wall-clock requirement on the oldest two frames.
   ring, a movement is detected when it enters the first 5 s of the ring, so the saved ring
   includes up to 5 s before the movement and ~25 s after it. Setting it smaller aligns the
   trigger closer to the oldest edge and captures more of the following N seconds.
-- Manual `POST /api/persist` jobs with `duration_secs` continue to export only the last N seconds.
+- Manual `POST /api/persist` jobs with `duration_secs` continue to export only the last N seconds
+  without clearing the ring.
 - `MotionDetector` caches block-averaged thumbnails (at most 120 px per side) keyed by timestamp,
   `Bytes` identity, length and a short head/tail fingerprint, so each frame in the window is
   decoded only once instead of on every 200 ms tick. Checks are skipped entirely when the

@@ -23,8 +23,9 @@ through an authenticated HTTPS web interface.
   time (comparing both against the oldest frame and between consecutive frames) using an ROI mask
   (`full`, `center`, `lower_third`) and a pixel-change threshold. Catches sustained movement as
   well as a quick walk-by that returns the scene to its original state. When motion is detected at
-  the ring start, the complete ring is exported — capturing the movement plus the following
-  `ring.duration_secs` seconds. Configurable via `movement_detection`, `movement_threshold`,
+  the ring start, the complete ring is exported and cleared — capturing the movement plus the
+  following footage so one episode produces a single recording. Configurable via
+  `movement_detection`, `movement_threshold`,
   `movement_window_secs`, `movement_mask`, and `movement_pixel_tolerance` in `config.toml`.
 - **Secured web UI**: HTTPS (rustls, TLS 1.2+), PBKDF2-HMAC-SHA256 password verification,
   HMAC-SHA256 signed sessions in `HttpOnly; Secure; SameSite=Strict` cookies, login rate limiting,

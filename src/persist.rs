@@ -1,5 +1,6 @@
 //! On-demand persistence of ring-buffer contents into playable media files via ffmpeg.
 
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io::SeekFrom;
 use std::os::unix::fs::PermissionsExt;
@@ -81,6 +82,9 @@ pub struct Recording {
 struct PersistState {
     jobs: Vec<Job>,
     recordings: Vec<Recording>,
+    /// Frozen ring snapshots for motion exports, keyed by job id. Captured when the
+    /// trigger fires so the ring can be cleared immediately without losing the footage.
+    snapshots: HashMap<String, Vec<Sample>>,
 }
 
 pub struct PersistManager {
@@ -258,13 +262,7 @@ impl PersistManager {
         Ok(job)
     }
 
-    /// Queues a persist job for the last `duration_secs` of the ring (or the whole ring).
-    pub async fn request(
-        self: &Arc<Self>,
-        duration_secs: Option<u64>,
-        label: Option<String>,
-    ) -> Result<Job> {
-        let job = self.enqueue_job(duration_secs, label).await?;
+    fn spawn_job(self: &Arc<Self>, job: &Job) {
         let mgr = Arc::clone(self);
         let job_id = job.id.clone();
         tokio::spawn(async move {
@@ -272,12 +270,37 @@ impl PersistManager {
                 error!(job = %job_id, "persist job failed: {:#}", e);
             }
         });
+    }
+
+    /// Queues a persist job for the last `duration_secs` of the ring (or the whole ring).
+    pub async fn request(
+        self: &Arc<Self>,
+        duration_secs: Option<u64>,
+        label: Option<String>,
+    ) -> Result<Job> {
+        let job = self.enqueue_job(duration_secs, label).await?;
+        self.spawn_job(&job);
         Ok(job)
     }
 
-    /// Queues a persist job that saves the complete ring on a motion trigger.
+    /// Queues a persist job that saves the complete ring on a motion trigger, atomically
+    /// draining the ring into a frozen snapshot so the same footage cannot trigger
+    /// additional exports.
     pub async fn request_motion_export(self: &Arc<Self>) -> Result<Job> {
-        self.request(None, Some("motion".into())).await
+        let job = self.enqueue_job(None, Some("motion".into())).await?;
+        let samples = self.ring.drain_all();
+        if samples.is_empty() {
+            self.update_job(&job.id, |j| {
+                j.status = JobStatus::Failed;
+                j.finished_at_ms = Some(now_ms());
+                j.error = Some("ring buffer is empty".into());
+            })
+            .await;
+            bail!("ring buffer is empty");
+        }
+        self.state.lock().await.snapshots.insert(job.id.clone(), samples);
+        self.spawn_job(&job);
+        Ok(job)
     }
 
     /// Saves the complete ring at graceful shutdown, after any in-flight export finishes.
@@ -306,7 +329,11 @@ impl PersistManager {
         self.update_job(job_id, |j| j.status = JobStatus::Running)
             .await;
 
-        let result = self.export_ring(job_id, 0).await;
+        let snapshot = self.state.lock().await.snapshots.remove(job_id);
+        let result = match snapshot {
+            Some(samples) => self.export_samples(job_id, &samples).await,
+            None => self.export_ring(job_id, 0).await,
+        };
         match result {
             Ok((filename, frames, duration_ms, size_bytes)) => {
                 self.update_job(job_id, |j| {
@@ -361,6 +388,16 @@ impl PersistManager {
             None => since,
         };
         let samples = self.ring.snapshot_since(since_requested);
+        self.export_samples(job_id, &samples).await
+    }
+
+    /// Renders a frozen ring snapshot (used by motion exports so clearing the live ring
+    /// cannot affect the recording).
+    async fn export_samples(
+        &self,
+        job_id: &str,
+        samples: &[Sample],
+    ) -> Result<(String, usize, u64, u64)> {
         let videos: Vec<&Sample> = samples
             .iter()
             .filter(|s| matches!(s.kind, SampleKind::Video { .. }))
@@ -1076,7 +1113,7 @@ mod tests {
             });
         }
         let stats = ring.stats();
-        let mgr = PersistManager::new(ring, storage.clone(), 16_000, 1)
+        let mgr = PersistManager::new(ring.clone(), storage.clone(), 16_000, 1)
             .await
             .unwrap();
         let job = mgr.request_motion_export().await.unwrap();
@@ -1105,6 +1142,103 @@ mod tests {
         .unwrap();
         assert_eq!(meta.start_ts_ms, stats.oldest_ts_ms.unwrap());
         assert_eq!(meta.end_ts_ms, stats.newest_ts_ms.unwrap());
+        assert_eq!(ring.stats().video_frames, 0, "ring must be cleared on motion export");
+        assert!(
+            mgr.request_motion_export().await.is_err(),
+            "empty ring must not queue a duplicate motion export"
+        );
+    }
+
+    #[tokio::test]
+    async fn sustained_movement_triggers_only_one_motion_export() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = StorageConfig {
+            dir: dir.path().join("recordings"),
+            container: "mp4".into(),
+            video_encoder: "libx264".into(),
+            audio_encoder: "none".into(),
+            ffmpeg: "ffmpeg".into(),
+            ..Default::default()
+        };
+        let ring = Arc::new(RingBuffer::new(4_000, 16 * 1024 * 1024, false));
+        let mgr = PersistManager::new(ring.clone(), storage, 16_000, 1)
+            .await
+            .unwrap();
+        let cfg = crate::config::CaptureConfig {
+            movement_detection: true,
+            movement_threshold: 5,
+            movement_window_secs: 5,
+            movement_mask: crate::motion::MotionMaskPattern::Full,
+            ..Default::default()
+        };
+        let mut detector = MotionDetector::new(&cfg);
+
+        let encode = |rect: (u32, u32, u32, u32)| {
+            let (x0, y0, x1, y1) = rect;
+            let mut img = image::RgbImage::from_pixel(40, 30, image::Rgb([10, 10, 10]));
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    img.put_pixel(x, y, image::Rgb([240, 240, 240]));
+                }
+            }
+            let mut jpeg = Vec::new();
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 95)
+                .encode_image(&img)
+                .unwrap();
+            bytes::Bytes::from(jpeg)
+        };
+        let calm = encode((0, 0, 0, 0));
+        let moving_a = encode((0, 0, 24, 20));
+        let moving_b = encode((14, 8, 38, 28));
+
+        let mut triggers = 0;
+        for step in 0..220i64 {
+            let ts = step * 66;
+            let jpeg = if (30..100).contains(&step) {
+                if step % 2 == 0 { moving_a.clone() } else { moving_b.clone() }
+            } else {
+                calm.clone()
+            };
+            ring.push(Sample {
+                ts_ms: ts,
+                kind: SampleKind::Video { jpeg },
+            });
+            if detector.check_ring_at(&ring, ts) {
+                triggers += 1;
+                mgr.request_motion_export().await.unwrap();
+                detector.on_ring_cleared();
+                assert_eq!(
+                    ring.stats().video_frames,
+                    0,
+                    "ring must be empty right after a motion export"
+                );
+            }
+        }
+        assert_eq!(triggers, 1, "one sustained movement must produce one export");
+        let (jobs, _) = mgr.status().await;
+        assert_eq!(jobs.len(), 1);
+
+        // A new movement after the clear must still trigger a fresh export.
+        let mut triggered_again = false;
+        for step in 220..260i64 {
+            let ts = step * 66;
+            let jpeg = if step >= 240 {
+                moving_a.clone()
+            } else {
+                calm.clone()
+            };
+            ring.push(Sample {
+                ts_ms: ts,
+                kind: SampleKind::Video { jpeg },
+            });
+            if detector.check_ring_at(&ring, ts) {
+                triggered_again = true;
+                mgr.request_motion_export().await.unwrap();
+                detector.on_ring_cleared();
+                break;
+            }
+        }
+        assert!(triggered_again, "new movement after clear must trigger again");
     }
 
     #[tokio::test]

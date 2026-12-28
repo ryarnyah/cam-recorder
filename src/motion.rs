@@ -37,6 +37,10 @@ const MAX_CACHE_FRAMES: usize = 1024;
 /// Maximum number of oldest video frames fetched for one check (covers 120 fps * 5 s).
 const MAX_RING_START_FRAMES: usize = 1024;
 
+/// Continuous calm time required before a disarmed detector can trigger again.
+/// Prevents one movement episode from producing repeated exports after the ring is cleared.
+const MIN_REARM_CALM_MS: i64 = 1_000;
+
 /// Region of interest monitored by the motion mask.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -512,9 +516,9 @@ pub struct MotionDetector {
     window_ms: i64,
     pattern: MotionMaskPattern,
     armed: bool,
-    /// Timestamp of the frame that caused the last trigger; once the ring start passes it,
-    /// the detector can arm again even if other motion remains in the window.
-    last_trigger_event_ts_ms: Option<i64>,
+    /// Wall-clock time of the most recent frame where motion was seen. After a trigger,
+    /// the detector re-arms only after `MIN_REARM_CALM_MS` of uninterrupted calm.
+    last_motion_wall_ms: Option<i64>,
     /// Identity of the oldest and newest frames and the frame count of the last inspected
     /// ring-start window. An append-only chronological ring cannot change without changing it.
     last_window_id: Option<(FrameKey, FrameKey, usize)>,
@@ -539,7 +543,7 @@ impl MotionDetector {
             window_ms: cfg.movement_window_secs.saturating_mul(1000) as i64,
             pattern: cfg.movement_mask,
             armed: true,
-            last_trigger_event_ts_ms: None,
+            last_motion_wall_ms: None,
             last_window_id: None,
             cached_mask: None,
             cache: HashMap::new(),
@@ -639,7 +643,7 @@ impl MotionDetector {
     }
 
     /// Checks the start of the ring; returns `true` when a complete-ring export should fire.
-    pub fn check_ring_at(&mut self, ring: &RingBuffer, _now_ms: i64) -> bool {
+    pub fn check_ring_at(&mut self, ring: &RingBuffer, now_ms: i64) -> bool {
         if !self.enabled {
             return false;
         }
@@ -666,32 +670,39 @@ impl MotionDetector {
         }
         self.last_window_id = window_id;
 
-        // Re-arm once the ring start passes the triggering event, even if overlapping
-        // motion keeps the inspected window active (prevents a permanently disarmed detector).
-        if let Some(event_ts) = self.last_trigger_event_ts_ms
-            && frames.first().is_some_and(|first| first.ts_ms > event_ts)
+        let motion_ts = self.detect_in_frames(&frames);
+        if motion_ts.is_some() {
+            self.last_motion_wall_ms = Some(now_ms);
+        } else if !self.armed
+            && self
+                .last_motion_wall_ms
+                .is_some_and(|last| now_ms.saturating_sub(last) >= MIN_REARM_CALM_MS)
         {
+            // A sustained calm gap ends the episode; a later movement can trigger again.
             self.armed = true;
+            self.last_motion_wall_ms = None;
         }
 
-        let motion_ts = self.detect_in_frames(&frames);
-        match motion_ts {
-            Some(event_ts) if self.armed => {
-                self.armed = false;
-                self.last_trigger_event_ts_ms = Some(event_ts);
-                true
-            }
-            Some(_) => false, // Disarmed: same episode already triggered an export.
-            None => {
-                self.armed = true;
-                false
-            }
+        if motion_ts.is_some() && self.armed {
+            self.armed = false;
+            true
+        } else {
+            false
         }
     }
 
     /// Checks the start of the ring using the current wall-clock time.
     pub fn check_ring(&mut self, ring: &RingBuffer) -> bool {
         self.check_ring_at(ring, now_ms())
+    }
+
+    /// Drops cached thumbnails after the ring has been drained by a motion export.
+    /// The disarm state is deliberately preserved: continuing movement in the fresh
+    /// ring must not trigger a second export for the same episode.
+    pub fn on_ring_cleared(&mut self) {
+        self.last_window_id = None;
+        self.cache.clear();
+        self.order.clear();
     }
 
     #[cfg(test)]
@@ -1355,7 +1366,7 @@ mod tests {
     }
 
     #[test]
-    fn detector_re_arms_for_overlapping_motion_events() {
+    fn detector_re_arms_only_after_a_calm_gap() {
         let cfg = CaptureConfig {
             movement_detection: true,
             movement_threshold: 5,
@@ -1363,15 +1374,34 @@ mod tests {
             movement_mask: MotionMaskPattern::Full,
             ..Default::default()
         };
-        let mut detector = MotionDetector::new(&cfg);
-        let ring = RingBuffer::new(10_000, 16 * 1024 * 1024, false);
         let calm = jpeg_with_rect(0, 0, 0, 0);
         let motion = jpeg_with_rect(0, 0, 24, 20);
-        let mut triggers = Vec::new();
+
+        // Continuous movement must trigger once, even with a calm ring window afterwards.
+        let mut detector = MotionDetector::new(&cfg);
+        let ring = RingBuffer::new(10_000, 16 * 1024 * 1024, false);
+        let mut triggers = 0;
         for step in 0..220i64 {
             let ts = step * 66;
-            // Two brief motion events ~1 second apart (shorter than the 5s default window).
-            let jpeg = if ts == 1_980 || ts == 2_970 {
+            let jpeg = if (30..100).contains(&step) {
+                motion.clone()
+            } else {
+                calm.clone()
+            };
+            ring.push(video(ts, jpeg));
+            if detector.check_ring_at(&ring, ts) {
+                triggers += 1;
+            }
+        }
+        assert_eq!(triggers, 1, "one movement episode must trigger once");
+
+        // A distinct later event separated by a calm gap must trigger again.
+        let mut detector = MotionDetector::new(&cfg);
+        let ring = RingBuffer::new(10_000, 16 * 1024 * 1024, false);
+        let mut triggers = Vec::new();
+        for step in 0..300i64 {
+            let ts = step * 66;
+            let jpeg = if step == 30 || step == 90 {
                 motion.clone()
             } else {
                 calm.clone()
@@ -1384,9 +1414,8 @@ mod tests {
         assert_eq!(
             triggers.len(),
             2,
-            "both closely spaced motion events must trigger (got {triggers:?})"
+            "separate episodes must trigger (got {triggers:?})"
         );
-        assert!(triggers[1] - triggers[0] <= 1_500);
     }
 
     #[test]

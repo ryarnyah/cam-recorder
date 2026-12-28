@@ -112,6 +112,20 @@ impl RingBuffer {
         inner.evict();
     }
 
+    /// Atomically returns all samples currently in the ring in chronological order and
+    /// empties it. Payloads are shared via `Bytes`, so this is cheap; frames pushed
+    /// afterwards go into a fresh ring and cannot re-trigger an export of the same footage.
+    pub fn drain_all(&self) -> Vec<Sample> {
+        let mut inner = self.inner.lock().unwrap();
+        let samples = inner.samples.drain(..).collect();
+        inner.bytes = 0;
+        inner.video_bytes = 0;
+        inner.audio_bytes = 0;
+        inner.video_frames = 0;
+        inner.audio_chunks = 0;
+        samples
+    }
+
     pub fn set_limits(&self, max_duration_ms: u64, max_bytes: u64) {
         assert!(max_duration_ms > 0);
         assert!(max_bytes > 0);
@@ -321,6 +335,26 @@ mod tests {
         assert_eq!(stats.max_bytes, 100);
         assert!(stats.duration_ms <= 300);
         assert!(stats.bytes <= 100);
+    }
+
+    #[test]
+    fn drain_all_empties_ring_and_returns_samples() {
+        let ring = RingBuffer::new(10_000, 100_000, true);
+        ring.push(audio(100, 4));
+        ring.push(video(110, 8));
+        ring.push(audio(120, 4));
+        ring.push(video(130, 9));
+        let drained = ring.drain_all();
+        assert_eq!(drained.len(), 4);
+        assert_eq!(drained[0].ts_ms, 100);
+        assert_eq!(drained[3].len(), 9);
+        let stats = ring.stats();
+        assert_eq!(stats.bytes, 0);
+        assert_eq!(stats.video_frames, 0);
+        assert_eq!(stats.audio_chunks, 0);
+        assert_eq!(stats.oldest_ts_ms, None);
+        ring.push(video(140, 5));
+        assert_eq!(ring.stats().video_frames, 1);
     }
 
     #[test]

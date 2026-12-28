@@ -15,8 +15,8 @@ audio_device = "default"
 audio_rate = 16000
 audio_channels = 1
 audio_chunk_ms = 40
-# Motion detection watches the start of the ring; a trigger saves the complete ring
-# (motion followed by the next `ring.duration_secs` seconds).
+# Motion detection watches the start of the ring; a trigger saves and clears the complete
+# ring (motion followed by the next footage), so one movement produces one recording.
 movement_detection = false
 movement_threshold = 5        # % of masked pixels that must change (0-100)
 movement_window_secs = 5      # seconds of ring time at the start to inspect for change
