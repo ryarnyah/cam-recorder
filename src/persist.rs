@@ -10,9 +10,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use futures_util::future::{join_all, try_join_all};
+use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncSeekExt, AsyncWriteExt, BufWriter};
+use std::process::Stdio;
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufWriter};
 use tokio::sync::{Mutex, Semaphore};
 use tracing::{error, info, warn};
 use uuid::Uuid;
@@ -30,8 +31,9 @@ pub use crate::motion::{
 const MAX_JOBS: usize = 20;
 const MAX_STATUS_RECORDINGS: usize = 200;
 const MAX_CACHED_RECORDINGS: usize = 1000;
-const FRAME_WRITE_BATCH: usize = 64;
 const WAV_WRITE_BUFFER: usize = 256 * 1024;
+/// Write buffer for the JPEG stream piped into ffmpeg's stdin.
+const FRAME_PIPE_BUFFER: usize = 512 * 1024;
 const FFMPEG_TIMEOUT_SECS: u64 = 600;
 const MAX_AUDIO_GAP_MS: i64 = 2000;
 
@@ -176,18 +178,24 @@ impl PersistManager {
             .map(|r| r.name.clone())
             .collect();
         let mut removed = 0;
+        let mut gone: Vec<String> = Vec::new();
         for name in &expired {
             match self.remove_recording_files(name).await {
                 Ok(true) => {
                     removed += 1;
+                    gone.push(name.clone());
                     info!(recording = %name, "expired recording deleted");
                 }
-                Ok(false) => {}
+                // Already gone on disk: drop the stale index entry too.
+                Ok(false) => gone.push(name.clone()),
                 Err(e) => warn!(recording = %name, "failed to delete expired recording: {:#}", e),
             }
         }
-        if removed > 0 {
-            self.refresh_recordings().await;
+        if !gone.is_empty() {
+            let mut state = self.state.lock().await;
+            for name in &gone {
+                Self::index_remove(&mut state, name);
+            }
         }
         removed
     }
@@ -216,7 +224,8 @@ impl PersistManager {
                 deleted += 1;
             }
         }
-        self.refresh_recordings().await;
+        // Everything on disk is gone: drop the whole index in place.
+        self.state.lock().await.recordings.clear();
         Ok(deleted)
     }
 
@@ -234,9 +243,11 @@ impl PersistManager {
     }
 
     async fn enqueue_job(&self, duration_secs: Option<u64>, label: Option<String>) -> Result<Job> {
-        if let Some(secs) = duration_secs && !(1..=3600).contains(&secs) {
+        if let Some(secs) = duration_secs
+            && !(1..=3600).contains(&secs)
+        {
             bail!("duration_secs must be between 1 and 3600");
-            }
+        }
         let label = match label {
             Some(l) => Some(sanitize_label(&l).context("invalid label")?),
             None => None,
@@ -298,7 +309,11 @@ impl PersistManager {
             .await;
             bail!("ring buffer is empty");
         }
-        self.state.lock().await.snapshots.insert(job.id.clone(), samples);
+        self.state
+            .lock()
+            .await
+            .snapshots
+            .insert(job.id.clone(), samples);
         self.spawn_job(&job);
         Ok(job)
     }
@@ -345,7 +360,7 @@ impl PersistManager {
                     j.size_bytes = size_bytes;
                 })
                 .await;
-                self.refresh_recordings().await;
+                // `render` already indexed the new recording; no directory rescan needed.
             }
             Err(e) => {
                 warn!(job = %job_id, "export failed: {:#}", e);
@@ -367,9 +382,12 @@ impl PersistManager {
         }
     }
 
-
     /// Exports the ring starting at `start_ts_ms` (0 or <= oldest exports the complete ring).
-    pub async fn export_ring(&self, job_id: &str, start_ts_ms: i64) -> Result<(String, usize, u64, u64)> {
+    pub async fn export_ring(
+        &self,
+        job_id: &str,
+        start_ts_ms: i64,
+    ) -> Result<(String, usize, u64, u64)> {
         let stats = self.ring.stats();
         let (Some(oldest), Some(newest)) = (stats.oldest_ts_ms, stats.newest_ts_ms) else {
             bail!("ring buffer is empty");
@@ -450,36 +468,6 @@ impl PersistManager {
         video_end: i64,
         job_id: &str,
     ) -> Result<(PathBuf, u64, usize)> {
-        let frames_dir = tmp.join("frames");
-        tokio::fs::create_dir_all(&frames_dir).await?;
-        let mut entries: Vec<(String, f64)> = Vec::with_capacity(videos.len());
-        // Write frame files in bounded concurrent batches to avoid one blocking-pool
-        // round-trip per frame on long exports.
-        for (batch_idx, batch) in videos.chunks(FRAME_WRITE_BATCH).enumerate() {
-            let base = batch_idx * FRAME_WRITE_BATCH;
-            let dir = &frames_dir;
-            let writes = batch.iter().enumerate().map(|(j, sample)| async move {
-                let i = base + j;
-                // Paths in an ffconcat v1 playlist are relative to the playlist's directory.
-                let file_name = format!("frame_{i:06}.jpg");
-                let SampleKind::Video { jpeg } = &sample.kind else {
-                    unreachable!()
-                };
-                tokio::fs::write(dir.join(&file_name), jpeg).await?;
-                Ok::<_, std::io::Error>((format!("frames/{file_name}"), i))
-            });
-            for (name, i) in try_join_all(writes).await? {
-                let next_ts = videos
-                    .get(i + 1)
-                    .map(|s| s.ts_ms)
-                    .unwrap_or(video_end.saturating_add(66));
-                let delta_ms = next_ts.saturating_sub(videos[i].ts_ms).clamp(1, 5000);
-                entries.push((name, delta_ms as f64 / 1000.0));
-            }
-        }
-        let concat_path = tmp.join("frames.ffconcat");
-        tokio::fs::write(&concat_path, build_ffconcat(&entries)).await?;
-
         let audio_wav = tmp.join("audio.wav");
         let mut has_audio = false;
         if !audios.is_empty() {
@@ -517,43 +505,35 @@ impl PersistManager {
         let out_name = format!("{base}.{}", self.storage.container);
         let out_path = self.storage.dir.join(&out_name);
 
-        let args = ffmpeg_args(
-            &self.storage,
-            &concat_path,
-            if has_audio { Some(&audio_wav) } else { None },
-            &out_path,
-            (video_end - video_start).max(100) as f64 / 1000.0 + 0.1,
-            video_start,
-            self.storage.burn_timestamp,
-        );
-        let mut output = run_ffmpeg(&self.storage.ffmpeg, &args).await?;
-        if !output.status.success() && self.storage.burn_timestamp {
-            // No freetype/fontconfig/font on this system: better an unlabelled
-            // recording than a failed export.
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            warn!(
-                job = %job_id,
-                "timestamp overlay failed, retrying without it: {}",
-                stderr.trim().chars().take(300).collect::<String>()
-            );
+        let duration_secs = (video_end - video_start).max(100) as f64 / 1000.0 + 0.1;
+        let frame_rate = average_frame_rate(videos);
+        let mut burn = self.storage.burn_timestamp;
+        loop {
             let args = ffmpeg_args(
                 &self.storage,
-                &concat_path,
+                frame_rate,
                 if has_audio { Some(&audio_wav) } else { None },
                 &out_path,
-                (video_end - video_start).max(100) as f64 / 1000.0 + 0.1,
+                duration_secs,
                 video_start,
-                false,
+                burn,
             );
-            output = run_ffmpeg(&self.storage.ffmpeg, &args).await?;
-        }
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            bail!(
-                "ffmpeg failed ({}): {}",
-                output.status,
-                stderr.trim().chars().take(800).collect::<String>()
-            );
+            let (status, stderr) = run_ffmpeg_frames(&self.storage.ffmpeg, &args, videos).await?;
+            if status.success() {
+                break;
+            }
+            if burn {
+                // No freetype/fontconfig/font on this system: better an unlabelled
+                // recording than a failed export.
+                warn!(
+                    job = %job_id,
+                    "timestamp overlay failed, retrying without it: {}",
+                    stderr_excerpt(&stderr, 300)
+                );
+                burn = false;
+                continue;
+            }
+            bail!("ffmpeg failed ({status}): {}", stderr_excerpt(&stderr, 800));
         }
         let meta = Recording {
             name: out_name.clone(),
@@ -568,12 +548,33 @@ impl PersistManager {
         };
         let sidecar = self.storage.dir.join(format!("{out_name}.json"));
         tokio::fs::write(&sidecar, serde_json::to_vec_pretty(&meta)?).await?;
-        Ok((out_path, meta.duration_ms, meta.frames))
+        // Index in place instead of rescanning the whole recordings directory.
+        let (duration_ms, frames) = (meta.duration_ms, meta.frames);
+        self.index_insert(meta).await;
+        Ok((out_path, duration_ms, frames))
+    }
+
+    /// Adds one recording to the in-memory index (newest first), replacing any
+    /// previous entry with the same name.
+    async fn index_insert(&self, meta: Recording) {
+        let mut state = self.state.lock().await;
+        state.recordings.retain(|r| r.name != meta.name);
+        state.recordings.push(meta);
+        state
+            .recordings
+            .sort_by_key(|a| std::cmp::Reverse(a.created_at_ms));
+        state.recordings.truncate(MAX_CACHED_RECORDINGS);
+    }
+
+    /// Drops one recording from the in-memory index without touching the disk.
+    fn index_remove(state: &mut PersistState, name: &str) {
+        state.recordings.retain(|r| r.name != name);
     }
 
     pub async fn delete_recording(&self, name: &str) -> Result<()> {
         if self.remove_recording_files(name).await? {
-            self.refresh_recordings().await;
+            let mut state = self.state.lock().await;
+            Self::index_remove(&mut state, name);
         }
         Ok(())
     }
@@ -670,24 +671,6 @@ impl Drop for CleanupDir {
             }
         }
     }
-}
-
-/// Builds an ffmpeg concat-demuxer playlist with explicit per-frame durations.
-pub fn build_ffconcat(entries: &[(String, f64)]) -> String {
-    let mut out = String::from("ffconcat version 1.0\n");
-    for (name, duration) in entries {
-        out.push_str("file '");
-        out.push_str(name);
-        out.push_str("'\n");
-        out.push_str(&format!("duration {duration:.6}\n"));
-    }
-    if let Some((last, _)) = entries.last() {
-        // Repeating the final file lets the concat demuxer honour its duration.
-        out.push_str("file '");
-        out.push_str(last);
-        out.push_str("'\n");
-    }
-    out
 }
 
 /// Standard 44-byte RIFF/WAVE header for 16-bit PCM.
@@ -929,13 +912,16 @@ fn drawtext_filter(storage: &StorageConfig, start_ts_ms: i64) -> String {
 
 fn ffmpeg_args(
     storage: &StorageConfig,
-    concat: &Path,
+    frame_rate: f64,
     audio: Option<&Path>,
     output: &Path,
     duration_secs: f64,
     start_ts_ms: i64,
     burn_timestamp: bool,
 ) -> Vec<OsString> {
+    // Input 0 is the JPEG stream written to ffmpeg's stdin: no temporary frame
+    // files are ever created, so an export performs one sequential write instead
+    // of hundreds of small file creates/reads on the storage device.
     let mut args: Vec<OsString> = vec![
         "-hide_banner".into(),
         "-loglevel".into(),
@@ -943,11 +929,15 @@ fn ffmpeg_args(
         "-nostdin".into(),
         "-y".into(),
         "-f".into(),
-        "concat".into(),
-        "-safe".into(),
-        "0".into(),
+        "image2pipe".into(),
+        // Declared explicitly: image2pipe's own probe can report codec "none" for
+        // valid streams, which aborts the export before a single frame is read.
+        "-c:v".into(),
+        "mjpeg".into(),
+        "-framerate".into(),
+        format!("{frame_rate:.3}").into(),
         "-i".into(),
-        concat.as_os_str().to_os_string(),
+        "pipe:0".into(),
     ];
     if let Some(audio) = audio {
         args.push("-i".into());
@@ -999,22 +989,91 @@ fn ffmpeg_args(
     }
     args.push("-t".into());
     args.push(format!("{duration_secs:.3}").into());
-    if storage.container == "mp4" {
-        args.push("-movflags".into());
-        args.push("+faststart".into());
-    }
     args.push(output.as_os_str().to_os_string());
     args
 }
 
-/// Runs ffmpeg with the given arguments, enforcing the export timeout.
-async fn run_ffmpeg(ffmpeg: &Path, args: &[OsString]) -> Result<std::process::Output> {
+/// Frames-per-second for the piped input, derived from the capture timestamps so
+/// the rendered timeline matches the ring's real timing. `image2pipe` assigns a
+/// constant rate, so per-frame jitter is smoothed into the average (the same
+/// clamping the old concat playlist applied per frame).
+fn average_frame_rate(videos: &[&Sample]) -> f64 {
+    if videos.len() < 2 {
+        return 10.0;
+    }
+    let mut span_ms = 0u64;
+    for pair in videos.windows(2) {
+        span_ms += pair[1].ts_ms.saturating_sub(pair[0].ts_ms).clamp(1, 5_000) as u64;
+    }
+    ((videos.len() as f64 - 1.0) * 1_000.0 / span_ms.max(1) as f64).clamp(1.0, 1_000.0)
+}
+
+/// First `limit` characters of ffmpeg's stderr, trimmed.
+fn stderr_excerpt(stderr: &[u8], limit: usize) -> String {
+    String::from_utf8_lossy(stderr)
+        .trim()
+        .chars()
+        .take(limit)
+        .collect()
+}
+
+/// Runs ffmpeg with `args`, streaming the JPEG payloads of `videos` into its stdin.
+/// Frames never touch the disk: one sequential pipe write replaces creating and
+/// re-reading a file per frame. stderr is drained concurrently so a chatty ffmpeg
+/// cannot stall on a full pipe while we feed it.
+async fn run_ffmpeg_frames(
+    ffmpeg: &Path,
+    args: &[OsString],
+    videos: &[&Sample],
+) -> Result<(std::process::ExitStatus, Vec<u8>)> {
     let mut cmd = tokio::process::Command::new(ffmpeg);
-    cmd.args(args).kill_on_drop(true);
-    tokio::time::timeout(Duration::from_secs(FFMPEG_TIMEOUT_SECS), cmd.output())
+    cmd.args(args)
+        .kill_on_drop(true)
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .stdout(Stdio::null());
+    let mut child = cmd.spawn().context("spawning ffmpeg")?;
+    let stdin = child.stdin.take().context("ffmpeg stdin unavailable")?;
+    let mut stderr = child.stderr.take().context("ffmpeg stderr unavailable")?;
+    let stderr_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        let _ = stderr.read_to_end(&mut buf).await;
+        buf
+    });
+
+    let mut writer = BufWriter::with_capacity(FRAME_PIPE_BUFFER, stdin);
+    let mut write_err = None;
+    for sample in videos {
+        let SampleKind::Video { jpeg } = &sample.kind else {
+            continue;
+        };
+        if let Err(e) = writer.write_all(jpeg).await {
+            write_err = Some(e);
+            break;
+        }
+    }
+    if write_err.is_none() {
+        write_err = writer.flush().await.err();
+    }
+    drop(writer); // EOF lets ffmpeg finish the final frame
+
+    if let Some(e) = write_err {
+        // ffmpeg is gone (bad args, missing encoder, ...): collect its complaint
+        // instead of blocking on a pipe nobody reads from.
+        let _ = child.start_kill();
+        let err = stderr_task.await.unwrap_or_default();
+        bail!(
+            "streaming frames to ffmpeg failed: {e}{}",
+            stderr_excerpt(&err, 400)
+        );
+    }
+
+    let status = tokio::time::timeout(Duration::from_secs(FFMPEG_TIMEOUT_SECS), child.wait())
         .await
         .context("ffmpeg timed out")?
-        .context("spawning ffmpeg")
+        .context("waiting for ffmpeg")?;
+    let err = stderr_task.await.unwrap_or_default();
+    Ok((status, err))
 }
 
 #[cfg(test)]
@@ -1022,15 +1081,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ffconcat_has_durations_and_final_repeat() {
-        let entries = vec![
-            ("frame_000000.jpg".into(), 0.066667),
-            ("frame_000001.jpg".into(), 0.066667),
-        ];
-        let text = build_ffconcat(&entries);
-        assert!(text.starts_with("ffconcat version 1.0\n"));
-        assert_eq!(text.matches("file '").count(), 3);
-        assert!(text.ends_with("file 'frame_000001.jpg'\n"));
+    fn ffmpeg_args_pipes_frames_from_stdin() {
+        let storage = StorageConfig::default();
+        let args = ffmpeg_args(
+            &storage,
+            15.152,
+            None,
+            Path::new("/tmp/out.mp4"),
+            30.1,
+            1_700_000_000_000,
+            false,
+        );
+        let as_str: Vec<String> = args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let value_after = |flag: &str| {
+            let i = as_str
+                .iter()
+                .position(|a| a == flag)
+                .unwrap_or_else(|| panic!("missing {flag} in {as_str:?}"));
+            as_str[i + 1].clone()
+        };
+        assert_eq!(value_after("-f"), "image2pipe");
+        assert_eq!(value_after("-i"), "pipe:0");
+        assert_eq!(value_after("-framerate"), "15.152");
+        // The input codec is declared (image2pipe's probe can report codec "none").
+        assert_eq!(value_after("-c:v"), "mjpeg");
+        // Frames arrive over stdin: no concat playlist and no extra mp4 rewrite pass.
+        assert!(!as_str.iter().any(|a| a == "concat"), "{as_str:?}");
+        assert!(!as_str.iter().any(|a| a == "+faststart"), "{as_str:?}");
     }
 
     #[test]
@@ -1163,7 +1243,8 @@ mod tests {
         let ring = Arc::new(RingBuffer::new(30_000, 16 * 1024 * 1024, false));
         let start = now_ms();
         for i in 0i64..8 {
-            let img = image::RgbImage::from_pixel(80, 60, image::Rgb([(40 + i * 8) as u8, 90, 180]));
+            let img =
+                image::RgbImage::from_pixel(80, 60, image::Rgb([(40 + i * 8) as u8, 90, 180]));
             let mut jpeg = Vec::new();
             image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 80)
                 .encode_image(&img)
@@ -1187,7 +1268,8 @@ mod tests {
         for _ in 0..120 {
             let (jobs, _) = mgr.status().await;
             if let Some(j) = jobs.iter().find(|j| j.id == job.id)
-                && (j.status == JobStatus::Done || j.status == JobStatus::Failed) {
+                && (j.status == JobStatus::Done || j.status == JobStatus::Failed)
+            {
                 done = Some(j.clone());
                 break;
             }
@@ -1205,7 +1287,11 @@ mod tests {
         .unwrap();
         assert_eq!(meta.start_ts_ms, stats.oldest_ts_ms.unwrap());
         assert_eq!(meta.end_ts_ms, stats.newest_ts_ms.unwrap());
-        assert_eq!(ring.stats().video_frames, 0, "ring must be cleared on motion export");
+        assert_eq!(
+            ring.stats().video_frames,
+            0,
+            "ring must be cleared on motion export"
+        );
         assert!(
             mgr.request_motion_export().await.is_err(),
             "empty ring must not queue a duplicate motion export"
@@ -1258,7 +1344,11 @@ mod tests {
         for step in 0..220i64 {
             let ts = step * 66;
             let jpeg = if (30..100).contains(&step) {
-                if step % 2 == 0 { moving_a.clone() } else { moving_b.clone() }
+                if step % 2 == 0 {
+                    moving_a.clone()
+                } else {
+                    moving_b.clone()
+                }
             } else {
                 calm.clone()
             };
@@ -1277,7 +1367,10 @@ mod tests {
                 );
             }
         }
-        assert_eq!(triggers, 1, "one sustained movement must produce one export");
+        assert_eq!(
+            triggers, 1,
+            "one sustained movement must produce one export"
+        );
         let (jobs, _) = mgr.status().await;
         assert_eq!(jobs.len(), 1);
 
@@ -1301,7 +1394,10 @@ mod tests {
                 break;
             }
         }
-        assert!(triggered_again, "new movement after clear must trigger again");
+        assert!(
+            triggered_again,
+            "new movement after clear must trigger again"
+        );
     }
 
     #[tokio::test]
@@ -1331,7 +1427,8 @@ mod tests {
         }
         let start = now_ms();
         for i in 0i64..5 {
-            let img = image::RgbImage::from_pixel(80, 60, image::Rgb([(40 + i * 8) as u8, 90, 180]));
+            let img =
+                image::RgbImage::from_pixel(80, 60, image::Rgb([(40 + i * 8) as u8, 90, 180]));
             let mut jpeg = Vec::new();
             image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 80)
                 .encode_image(&img)
@@ -1375,7 +1472,7 @@ mod tests {
     fn burn_filter(storage: &StorageConfig, start_ts_ms: i64) -> String {
         let args = ffmpeg_args(
             storage,
-            Path::new("/tmp/frames.ffconcat"),
+            15.0,
             None,
             Path::new("/tmp/out.mp4"),
             1.0,
@@ -1402,7 +1499,7 @@ mod tests {
         // Disabled: no filter is passed to ffmpeg at all.
         let args = ffmpeg_args(
             &storage,
-            Path::new("/tmp/frames.ffconcat"),
+            15.0,
             None,
             Path::new("/tmp/out.mp4"),
             1.0,
@@ -1544,9 +1641,7 @@ mod tests {
             ..Default::default()
         };
         let ring = Arc::new(RingBuffer::new(30_000, 1024 * 1024, false));
-        let mgr = PersistManager::new(ring, storage, 16_000, 1)
-            .await
-            .unwrap();
+        let mgr = PersistManager::new(ring, storage, 16_000, 1).await.unwrap();
         assert_eq!(mgr.status().await.1.len(), 3);
 
         assert_eq!(mgr.delete_all_recordings().await.unwrap(), 3);
@@ -1576,9 +1671,7 @@ mod tests {
             ..Default::default()
         };
         let ring = Arc::new(RingBuffer::new(30_000, 1024 * 1024, false));
-        let mgr = PersistManager::new(ring, storage, 16_000, 1)
-            .await
-            .unwrap();
+        let mgr = PersistManager::new(ring, storage, 16_000, 1).await.unwrap();
         assert_eq!(mgr.retention_secs(), 60);
         let (_, recordings) = mgr.status().await;
         assert_eq!(recordings.len(), 1);
