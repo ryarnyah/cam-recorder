@@ -43,6 +43,18 @@ cargo build --release
 Requires a C compiler (for `ring` and `zstd-sys`), `ffmpeg` for persistence, and `openssl` only
 for the certificate helper script.
 
+### Debian package
+
+`make deb` (default target `aarch64-unknown-linux-gnu`) builds `target/debian/*.deb` inside a
+Debian Trixie container (`docker/Dockerfile.deb`), matching Raspberry Pi OS Trixie (glibc 2.41).
+Other targets: `make deb-armhf`, `make deb-amd64`, or `make deb TARGET=<rust-triple>`.
+Needs Docker/Podman, rustup (>= 1.101) and `cargo-deb` on the host; `.github/workflows/release.yml`
+uses the same build environment.
+
+Building the package directly on a newer host (e.g. Ubuntu 26.04, glibc 2.43) makes
+`dpkg-shlibdeps` read the host's `libc6-*-cross.shlibs` and emit a `libc6 (>= 2.43)` dependency
+that the target cannot satisfy, so use the container to produce installable packages.
+
 ## Quick start
 
 ```sh

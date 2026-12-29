@@ -1,0 +1,12 @@
+# Build environment for Debian packages targeting Raspberry Pi OS Trixie
+# (Debian 13, glibc 2.41). Cross-building on a newer host makes dpkg-shlibdeps
+# read the host's libc6-*-cross.shlibs and emit a libc6 dependency (e.g.
+# >= 2.43) that cannot be installed on the target.
+FROM debian:trixie
+
+RUN apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        build-essential ca-certificates curl dpkg-dev git libclang-dev \
+        gcc-aarch64-linux-gnu g++-aarch64-linux-gnu libc6-arm64-cross \
+        gcc-arm-linux-gnueabihf g++-arm-linux-gnueabihf libc6-armhf-cross && \
+    rm -rf /var/lib/apt/lists/*

@@ -8,23 +8,32 @@ jobs:
   release-deb:
     name: Build .deb package
     runs-on: ubuntu-latest
+    # Build inside the oldest supported target distro (Raspberry Pi OS Trixie =
+    # Debian 13, glibc 2.41). Cross-building on a newer distro makes
+    # dpkg-shlibdeps read the build host's cross shlibs and emit a libc6
+    # dependency (e.g. >= 2.43) that the target cannot satisfy, even when the
+    # binary does not actually use any symbols from that glibc version.
+    container: debian:trixie
     strategy:
       matrix:
         rust-toolchain: [stable]
         target: [armv7-unknown-linux-gnueabihf, aarch64-unknown-linux-gnu, x86_64-unknown-linux-gnu]
 
     steps:
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential ca-certificates curl dpkg-dev git libclang-dev \
+            gcc-aarch64-linux-gnu g++-aarch64-linux-gnu libc6-arm64-cross \
+            gcc-arm-linux-gnueabihf g++-arm-linux-gnueabihf libc6-armhf-cross
+
       - uses: actions/checkout@v4
 
       - name: Install Rust
         uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           toolchain: ${{ matrix.rust-toolchain }}
-
-      - name: Install multiarch deps
-        run: |
-          sudo apt update
-          sudo apt install -y g++-aarch64-linux-gnu gcc-aarch64-linux-gnu gcc-arm-linux-gnueabihf g++-arm-linux-gnueabihf
 
       - name: Install cargo-deb
         run: cargo install cargo-deb
