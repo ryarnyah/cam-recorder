@@ -53,6 +53,8 @@ for the certificate helper script.
 cargo run --release -- --hash-password 'choose-a-strong-password'
 cp config.example.toml config.toml
 # edit web.password_hash with the hash printed above
+# edit storage.dir to "recordings" (local dev) - the example ships the
+# absolute path the systemd service expects
 chmod 600 config.toml
 
 # 3. Run

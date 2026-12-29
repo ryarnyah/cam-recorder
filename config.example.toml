@@ -29,7 +29,7 @@ movement_pixel_tolerance = 20 # per-channel RGB change (0-255); lower = more sen
 # Time span and memory budget of the compressed ring buffer.
 # Oldest samples are evicted when either limit is exceeded; both can be changed live from the UI.
 duration_secs = 30
-max_bytes = 134217728            # 128 MiB
+max_bytes = 67108864             # 64 MiB; a 30 s ring at 640x480/15 fps is ~20 MiB
 # JPEG quality when software-encoding raw V4L2 frames (MJPG camera frames are passed through).
 jpeg_quality = 75
 # Audio chunk compression inside the ring: "zstd" or "none".
@@ -49,7 +49,10 @@ password_hash = "pbkdf2-sha256$310000$REPLACE_WITH_BASE64_SALT$REPLACE_WITH_BASE
 session_ttl_secs = 3600
 
 [storage]
-dir = "recordings"
+# Absolute path: the systemd service runs with ProtectSystem=strict and only
+# allows writes under /var/lib/cam-recorder. A relative path (e.g. "recordings")
+# resolves against the working directory and is convenient for local dev runs.
+dir = "/var/lib/cam-recorder/recordings"
 container = "mp4"                # mp4 | mkv | webm
 video_encoder = "libx264"        # libx264 (mp4/mkv) | copy | libvpx / libvpx-vp9 (webm)
 audio_encoder = "aac"            # aac (mp4/mkv) | libopus (webm/mkv) | none

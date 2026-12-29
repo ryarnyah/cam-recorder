@@ -44,6 +44,15 @@ zstd = "0.14"
 [dev-dependencies]
 tempfile = "3"
 
+# Tuned for the target appliance (Raspberry Pi class boards): fewer, larger codegen
+# units and fat LTO trade build time for runtime speed; abort removes the unwind
+# tables from the shipped binary.
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
 [package.metadata.deb]
 depends = "$auto, ffmpeg"
 maintainer-scripts = "debian/"

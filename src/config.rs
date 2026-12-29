@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_CONFIG_PATH: &str = "config.toml";
 pub const PBKDF2_ITERATIONS: u32 = 310_000;
-const MIN_BYTES: u64 = 1024 * 1024;              // 1 MiB
-const MAX_BYTES: u64 = 4 * 1024 * 1024 * 1024;   // 4 GiB
+const MIN_BYTES: u64 = 1024 * 1024; // 1 MiB
+const MAX_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -146,7 +146,7 @@ impl Default for RingConfig {
     fn default() -> Self {
         Self {
             duration_secs: 30,
-            max_bytes: 128 * 1024 * 1024,
+            max_bytes: 64 * 1024 * 1024,
             jpeg_quality: 75,
             audio_compression: "zstd".to_string(),
             zstd_level: 3,

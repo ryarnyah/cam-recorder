@@ -1,5 +1,11 @@
 [target.aarch64-unknown-linux-gnu]
 linker = "aarch64-linux-gnu-gcc"
+# Raspberry Pi 3 (BCM2837, Cortex-A53): schedule for the in-order A53 pipeline.
+# LLVM's cortex-a53 model enables +aes/+sha2, but the Pi 3 does *not* implement
+# the optional ARMv8 crypto extensions - leaving them on yields SIGILL at runtime.
+rustflags = ["-C", "target-cpu=cortex-a53", "-C", "target-feature=-aes,-sha2"]
 
+# armv7 builds stay generic: that package also runs on older boards
+# (Cortex-A7/A53 in AArch32) whose feature sets differ.
 [target.armv7-unknown-linux-gnueabihf]
 linker = "arm-linux-gnueabihf-gcc"
