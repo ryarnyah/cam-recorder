@@ -37,6 +37,10 @@ const MAX_CACHE_FRAMES: usize = 1024;
 /// Maximum number of oldest video frames fetched for one check (covers 120 fps * 5 s).
 const MAX_RING_START_FRAMES: usize = 1024;
 
+/// Above this pixel count the contiguous full-mask path is skipped: `8M * 255`
+/// still fits an `i32` illumination sum, larger frames use the `i64` generic path.
+const FULL_MASK_MAX_PIXELS: usize = 8_000_000;
+
 /// Continuous calm time required before a disarmed detector can trigger again.
 /// Prevents one movement episode from producing repeated exports after the ring is cleared.
 const MIN_REARM_CALM_MS: i64 = 1_000;
@@ -172,6 +176,14 @@ pub fn masked_rgb_diff_pct(
     let prev_raw = prev.as_raw();
     let curr_raw = curr.as_raw();
 
+    // Every-pixel mask (the default "full" pattern): skip the per-pixel bit test
+    // entirely. Two contiguous scans over RGB triples are auto-vectorizable, while
+    // the row-wise bit cursor below forces a branch per pixel.
+    let total_pixels = (width as usize) * (height as usize);
+    if total_pixels <= FULL_MASK_MAX_PIXELS && mask_bit_count(mask) == total_pixels {
+        return Some(full_mask_diff_pct(prev_raw, curr_raw, tolerance));
+    }
+
     // Pass 1: estimate the global per-channel illumination shift over monitored pixels.
     let mut monitored = 0usize;
     let mut sum = [0i64; 3];
@@ -202,6 +214,42 @@ pub fn masked_rgb_diff_pct(
         }
     });
     Some(changed as f64 * 100.0 / monitored as f64)
+}
+
+/// Illumination-invariant changed-pixel percentage when *every* pixel is monitored.
+///
+/// Same two-pass algorithm as [`masked_rgb_diff_pct`], but operating on contiguous
+/// byte runs so the compiler can vectorize both passes.
+fn full_mask_diff_pct(prev_raw: &[u8], curr_raw: &[u8], tolerance: u8) -> f64 {
+    let (prev_rgb, _) = prev_raw.as_chunks::<3>();
+    let (curr_rgb, _) = curr_raw.as_chunks::<3>();
+    let mut monitored = 0usize;
+    let mut sum = [0i32; 3];
+    for (p, c) in prev_rgb.iter().zip(curr_rgb) {
+        monitored += 1;
+        sum[0] += p[0] as i32 - c[0] as i32;
+        sum[1] += p[1] as i32 - c[1] as i32;
+        sum[2] += p[2] as i32 - c[2] as i32;
+    }
+    if monitored == 0 {
+        return 0.0;
+    }
+    let shift = [
+        sum[0] / monitored as i32,
+        sum[1] / monitored as i32,
+        sum[2] / monitored as i32,
+    ];
+    let tol = tolerance as u32;
+    let mut changed = 0usize;
+    for (p, c) in prev_rgb.iter().zip(curr_rgb) {
+        let dr = ((p[0] as i32 - c[0] as i32) - shift[0]).unsigned_abs();
+        let dg = ((p[1] as i32 - c[1] as i32) - shift[1]).unsigned_abs();
+        let db = ((p[2] as i32 - c[2] as i32) - shift[2]).unsigned_abs();
+        if dr > tol || dg > tol || db > tol {
+            changed += 1;
+        }
+    }
+    changed as f64 * 100.0 / monitored as f64
 }
 
 /// Decodes two JPEG frames and returns the percentage of *monitored* pixels that changed.
@@ -474,7 +522,7 @@ pub fn motion_at_ring_start_with_tolerance(
 
 /// Identity of a cached frame. `Bytes` clones share an allocation, so pointer + length
 /// plus a small content fingerprint avoids hashing multi-KB JPEG payloads on every tick.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 struct FrameKey {
     ts_ms: i64,
     ptr: usize,
@@ -530,6 +578,11 @@ pub struct MotionDetector {
     cache: HashMap<FrameKey, Arc<RgbImage>>,
     /// Eviction order for `cache`, oldest first.
     order: VecDeque<FrameKey>,
+    /// Percentage-vs-threshold outcome of frame pairs already compared, keyed by the
+    /// identity of *both* frames. While the window slides, consecutive pairs keep their
+    /// identity, so a tick only pays for pairs involving genuinely new frames instead
+    /// of re-running every comparison in the window.
+    pair_cache: HashMap<(FrameKey, FrameKey), bool>,
     /// Number of JPEG decodes performed since construction.
     decodes: u64,
 }
@@ -548,6 +601,7 @@ impl MotionDetector {
             cached_mask: None,
             cache: HashMap::new(),
             order: VecDeque::new(),
+            pair_cache: HashMap::new(),
             decodes: 0,
         }
     }
@@ -579,6 +633,9 @@ impl MotionDetector {
                 self.cache.remove(&key);
             }
         }
+        // Pair results are only meaningful while both frames are still in the window.
+        self.pair_cache
+            .retain(|(a, b), _| a.ts_ms >= oldest_ts_ms && b.ts_ms >= oldest_ts_ms);
     }
 
     fn mask_for(&mut self, width: u32, height: u32) -> &[u8] {
@@ -605,8 +662,8 @@ impl MotionDetector {
 
         // Use the first decodable frame as the baseline so a single corrupt frame does not
         // disable detection for the rest of the window.
-        let mut baseline: Option<Arc<RgbImage>> = None;
-        let mut prev_img: Option<Arc<RgbImage>> = None;
+        let mut baseline: Option<(FrameKey, Arc<RgbImage>)> = None;
+        let mut prev: Option<(FrameKey, Arc<RgbImage>)> = None;
         let mut prev_jpeg: &[u8] = &[];
         for sample in frames {
             let SampleKind::Video { jpeg } = &sample.kind else {
@@ -620,26 +677,52 @@ impl MotionDetector {
             let Some(img) = self.get_or_decode(key, jpeg) else {
                 continue;
             };
-            if let Some(base) = &baseline {
-                if img.dimensions() != base.dimensions() {
-                    continue;
-                }
-                let prev = prev_img.as_ref().expect("baseline implies previous frame");
-                let (pattern, threshold, tolerance) =
-                    (self.pattern, self.threshold, self.tolerance);
-                let mask = self.mask_for(base.width(), base.height());
-                if frame_motion(base, &img, Some(mask), pattern, threshold, tolerance)
-                    || frame_motion(prev, &img, Some(mask), pattern, threshold, tolerance)
-                {
-                    return Some(sample.ts_ms);
-                }
-                prev_img = Some(img);
-            } else {
-                baseline = Some(Arc::clone(&img));
-                prev_img = Some(img);
+            let entry = (key, img);
+            let Some(base) = baseline.as_ref() else {
+                baseline = Some(entry.clone());
+                prev = Some(entry);
+                continue;
+            };
+            if entry.1.dimensions() != base.1.dimensions() {
+                continue;
             }
+            let prev_entry = prev.as_ref().expect("baseline implies previous frame");
+            if self.motion_between(base, &entry) || self.motion_between(prev_entry, &entry) {
+                return Some(sample.ts_ms);
+            }
+            prev = Some(entry);
         }
         None
+    }
+
+    /// Threshold comparison for one frame pair, memoized by the identity of both frames:
+    /// a sliding window only recomputes pairs that involve a frame it has not seen before.
+    fn motion_between(
+        &mut self,
+        a: &(FrameKey, Arc<RgbImage>),
+        b: &(FrameKey, Arc<RgbImage>),
+    ) -> bool {
+        if a.1.dimensions() != b.1.dimensions() {
+            return false;
+        }
+        // Order the pair so the same two frames share one entry regardless of direction.
+        let (first, second) = if a.0 <= b.0 { (a, b) } else { (b, a) };
+        let pair = (first.0, second.0);
+        if let Some(&known) = self.pair_cache.get(&pair) {
+            return known;
+        }
+        let (pattern, threshold, tolerance) = (self.pattern, self.threshold, self.tolerance);
+        let mask = self.mask_for(second.1.width(), second.1.height());
+        let hit = frame_motion(
+            &first.1,
+            &second.1,
+            Some(mask),
+            pattern,
+            threshold,
+            tolerance,
+        );
+        self.pair_cache.insert(pair, hit);
+        hit
     }
 
     /// Checks the start of the ring; returns `true` when a complete-ring export should fire.
@@ -703,6 +786,7 @@ impl MotionDetector {
         self.last_window_id = None;
         self.cache.clear();
         self.order.clear();
+        self.pair_cache.clear();
     }
 
     #[cfg(test)]
