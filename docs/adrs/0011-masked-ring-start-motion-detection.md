@@ -41,8 +41,12 @@ not a wall-clock requirement on the oldest two frames.
   - `capture.movement_pixel_tolerance` (default 20) sets the per-channel RGB difference above
     which a pixel counts as changed, allowing sensitivity tuning for small or distant subjects.
   - `MotionDetector` triggers once per motion episode. After a trigger it stays disarmed until
-    at least 1 s of uninterrupted calm has elapsed, so continuing movement cannot produce
-    repeated exports.
+    the *live* (newest) frames have shown at least 1 s of uninterrupted calm and the triggering
+    episode has scrolled out of the inspected ring-start window (or the whole window is calm),
+    with a hard disarm cap so slow exposure/scene drift cannot lock detection out permanently.
+    Re-arming checks only consecutive pairs in the newest 1 s of the ring, not the whole
+    ring-start window: comparing a 5 s baseline on a real camera always finds some drift, which
+    previously kept the detector disarmed forever after its first trigger.
 - A dedicated OS thread polls `RingBuffer::oldest_video_frames_in_window()` every 200 ms and calls
   `PersistManager::request_motion_export()`, which atomically drains the ring into a frozen
   snapshot for the job and clears the live ring. This saves the complete triggering footage
@@ -50,8 +54,9 @@ not a wall-clock requirement on the oldest two frames.
   ffmpeg renders asynchronously; capture continues into a fresh ring. Keeping JPEG decoding
   off the Tokio worker threads prevents web requests from stalling during motion checks.
 - The V4L2 capture thread no longer runs its own motion logic; it only captures frames.
-- `RingBuffer::oldest_video_frames_in_window()` provides O(n) access to the start of the ring
-  without snapshotting the whole buffer, anchored on the oldest video frame's timestamp.
+- `RingBuffer::oldest_video_frames_in_window()` and `newest_video_frames_in_window()` provide O(n)
+  access to both ends of the ring without snapshotting the whole buffer, anchored on the oldest
+  and newest video frame timestamps respectively.
 
 ## Consequences
 

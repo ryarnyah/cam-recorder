@@ -219,6 +219,34 @@ impl RingBuffer {
         }
         out
     }
+
+    /// Returns the last `window_ms` of video samples (always at least the newest two if
+    /// present), capped at `max_frames`, in chronological order. Anchoring on the newest
+    /// video frame avoids skew when an audio chunk is newer.
+    pub fn newest_video_frames_in_window(&self, window_ms: i64, max_frames: usize) -> Vec<Sample> {
+        if max_frames == 0 {
+            return Vec::new();
+        }
+        let inner = self.inner.lock().unwrap();
+        let videos: Vec<&Sample> = inner
+            .samples
+            .iter()
+            .filter(|s| matches!(s.kind, SampleKind::Video { .. }))
+            .collect();
+        let Some(newest) = videos.last() else {
+            return Vec::new();
+        };
+        let start_ts = newest.ts_ms.saturating_sub(window_ms.max(0));
+        let mut out = Vec::new();
+        for s in videos.into_iter().rev() {
+            if out.len() >= max_frames || (out.len() >= 2 && s.ts_ms < start_ts) {
+                break;
+            }
+            out.push(s.clone());
+        }
+        out.reverse();
+        out
+    }
 }
 
 impl RingInner {
@@ -372,6 +400,22 @@ mod tests {
         // Zero-length window still returns the oldest pair.
         let pair = ring.oldest_video_frames_in_window(0, 100);
         assert_eq!(pair.len(), 2);
+    }
+
+    #[test]
+    fn newest_video_frames_in_window_anchors_on_newest_video_frame() {
+        let ring = RingBuffer::new(10_000, 100_000, true);
+        for ts in [1_000, 1_100, 1_200, 2_000] {
+            ring.push(video(ts, 10));
+        }
+        ring.push(audio(2_010, 10)); // audio chunk slightly newer than the last video frame
+        let frames = ring.newest_video_frames_in_window(500, 100);
+        assert_eq!(
+            frames.iter().map(|s| s.ts_ms).collect::<Vec<_>>(),
+            vec![1_200, 2_000]
+        );
+        assert_eq!(ring.newest_video_frames_in_window(0, 100).len(), 2);
+        assert!(ring.newest_video_frames_in_window(500, 0).is_empty());
     }
 
     #[test]

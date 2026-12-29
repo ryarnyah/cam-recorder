@@ -258,6 +258,9 @@ impl Config {
         if self.capture.movement_threshold > 100 {
             bail!("capture.movement_threshold must be between 0 and 100");
         }
+        if self.capture.movement_window_secs > 3600 {
+            bail!("capture.movement_window_secs must be <= 3600");
+        }
 
         if !(1..=3600).contains(&self.ring.duration_secs) {
             bail!("ring.duration_secs must be between 1 and 3600");
@@ -350,5 +353,20 @@ impl Config {
 
     pub fn ring_duration_ms(&self) -> u64 {
         self.ring.duration_secs * 1000
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn movement_window_secs_is_bounded() {
+        let mut cfg = Config::default();
+        cfg.web.password_hash = Some("pbkdf2-sha256$1$AQ==$AQ==".into());
+        cfg.capture.movement_window_secs = 3600;
+        assert!(cfg.validate().is_ok());
+        cfg.capture.movement_window_secs = u64::MAX;
+        assert!(cfg.validate().is_err());
     }
 }

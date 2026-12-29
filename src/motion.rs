@@ -37,6 +37,9 @@ const MAX_CACHE_FRAMES: usize = 1024;
 /// Maximum number of oldest video frames fetched for one check (covers 120 fps * 5 s).
 const MAX_RING_START_FRAMES: usize = 1024;
 
+/// Maximum number of newest video frames fetched for a live-calm check (120 fps * 1 s).
+const MAX_LIVE_FRAMES: usize = 256;
+
 /// Above this pixel count the contiguous full-mask path is skipped: `8M * 255`
 /// still fits an `i32` illumination sum, larger frames use the `i64` generic path.
 const FULL_MASK_MAX_PIXELS: usize = 8_000_000;
@@ -44,6 +47,11 @@ const FULL_MASK_MAX_PIXELS: usize = 8_000_000;
 /// Continuous calm time required before a disarmed detector can trigger again.
 /// Prevents one movement episode from producing repeated exports after the ring is cleared.
 const MIN_REARM_CALM_MS: i64 = 1_000;
+
+/// Hard cap on how long a detector can stay disarmed after a trigger. Even if a camera's
+/// noise never gives a full calm second in the live frames, a later movement must still
+/// be able to trigger rather than locking detection out forever.
+const MAX_DISARM_MS: i64 = 120_000;
 
 /// Region of interest monitored by the motion mask.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -120,6 +128,27 @@ pub fn mask_bit_count(mask: &[u8]) -> usize {
     mask.iter().map(|b| b.count_ones() as usize).sum()
 }
 
+/// Returns whether every pixel of a `width x height` frame is monitored by `mask`
+/// (including that trailing padding bits in the last byte are clear).
+fn is_full_mask(mask: &[u8], width: usize, height: usize) -> bool {
+    let total_pixels = width.saturating_mul(height);
+    let required_bytes = total_pixels.div_ceil(8);
+    if mask.len() < required_bytes
+        || !mask[..required_bytes - 1].iter().all(|&b| b == 0xFF)
+    {
+        return false;
+    }
+    let Some(&last) = mask.get(required_bytes - 1) else {
+        return false;
+    };
+    let used_bits = total_pixels % 8;
+    if used_bits == 0 {
+        last == 0xFF
+    } else {
+        last == (0xFFu8 << (8 - used_bits))
+    }
+}
+
 /// Visits the RGB byte offset of every monitored pixel using a row-wise bit cursor,
 /// avoiding a per-pixel coordinate-to-bit recomputation.
 fn for_each_monitored_pixel(mask: &[u8], width: u32, height: u32, mut visit: impl FnMut(usize)) {
@@ -180,7 +209,9 @@ pub fn masked_rgb_diff_pct(
     // entirely. Two contiguous scans over RGB triples are auto-vectorizable, while
     // the row-wise bit cursor below forces a branch per pixel.
     let total_pixels = (width as usize) * (height as usize);
-    if total_pixels <= FULL_MASK_MAX_PIXELS && mask_bit_count(mask) == total_pixels {
+    if total_pixels <= FULL_MASK_MAX_PIXELS
+        && is_full_mask(mask, width as usize, height as usize)
+    {
         return Some(full_mask_diff_pct(prev_raw, curr_raw, tolerance));
     }
 
@@ -564,9 +595,15 @@ pub struct MotionDetector {
     window_ms: i64,
     pattern: MotionMaskPattern,
     armed: bool,
-    /// Wall-clock time of the most recent frame where motion was seen. After a trigger,
-    /// the detector re-arms only after `MIN_REARM_CALM_MS` of uninterrupted calm.
+    /// Wall-clock time of the last trigger, used to bound the disarm period.
+    disarmed_since_wall_ms: Option<i64>,
+    /// Wall-clock time of the most recent strong motion seen in the newest frames.
     last_motion_wall_ms: Option<i64>,
+    /// Ring timestamp of that most recent live motion, used to wait until the same
+    /// episode has scrolled out of the inspected ring-start window before re-arming.
+    last_motion_ts_ms: Option<i64>,
+    /// Identity of the newest live frame last inspected (timestamp + JPEG length).
+    last_live_id: Option<(i64, usize)>,
     /// Identity of the oldest and newest frames and the frame count of the last inspected
     /// ring-start window. An append-only chronological ring cannot change without changing it.
     last_window_id: Option<(FrameKey, FrameKey, usize)>,
@@ -593,10 +630,16 @@ impl MotionDetector {
             enabled: cfg.movement_detection,
             threshold: cfg.movement_threshold,
             tolerance: cfg.movement_pixel_tolerance,
-            window_ms: cfg.movement_window_secs.saturating_mul(1000) as i64,
+            window_ms: cfg
+                .movement_window_secs
+                .saturating_mul(1000)
+                .min(i64::MAX as u64) as i64,
             pattern: cfg.movement_mask,
             armed: true,
+            disarmed_since_wall_ms: None,
             last_motion_wall_ms: None,
+            last_motion_ts_ms: None,
+            last_live_id: None,
             last_window_id: None,
             cached_mask: None,
             cache: HashMap::new(),
@@ -725,11 +768,55 @@ impl MotionDetector {
         hit
     }
 
+    /// Returns whether consecutive distinct frames in the newest part of the ring show
+    /// motion. Unlike [`Self::detect_in_frames`], this does not compare against a distant
+    /// baseline, so slow exposure/scene drift cannot keep the detector disarmed.
+    fn detect_live_motion(&mut self, frames: &[Sample]) -> bool {
+        let mut prev: Option<(FrameKey, Arc<RgbImage>)> = None;
+        let mut prev_jpeg: &[u8] = &[];
+        for sample in frames {
+            let SampleKind::Video { jpeg } = &sample.kind else {
+                continue;
+            };
+            if jpeg.as_ref() == prev_jpeg {
+                continue;
+            }
+            prev_jpeg = jpeg.as_ref();
+            let key = FrameKey::new(sample.ts_ms, jpeg);
+            let Some(img) = self.get_or_decode(key, jpeg) else {
+                continue;
+            };
+            let entry = (key, img);
+            if let Some(p) = prev.as_ref()
+                && p.1.dimensions() == entry.1.dimensions()
+                && self.motion_between(p, &entry)
+            {
+                return true;
+            }
+            prev = Some(entry);
+        }
+        false
+    }
+
     /// Checks the start of the ring; returns `true` when a complete-ring export should fire.
     pub fn check_ring_at(&mut self, ring: &RingBuffer, now_ms: i64) -> bool {
         if !self.enabled {
             return false;
         }
+
+        // Inspect the live (newest) frames for re-arming. A 5 s ring-start window always
+        // holds some slow drift or sensor noise on a real camera; requiring that whole
+        // window to be motionless would keep the detector disarmed forever after a trigger.
+        let live = ring.newest_video_frames_in_window(MIN_REARM_CALM_MS, MAX_LIVE_FRAMES);
+        let newest_live = live.last().map(|s| (s.ts_ms, s.len()));
+        if !self.armed && newest_live.is_some() && self.last_live_id != newest_live {
+            self.last_live_id = newest_live;
+            if self.detect_live_motion(&live) {
+                self.last_motion_wall_ms = Some(now_ms);
+                self.last_motion_ts_ms = newest_live.map(|(ts, _)| ts);
+            }
+        }
+
         let frames = ring.oldest_video_frames_in_window(self.window_ms, MAX_RING_START_FRAMES);
         let window_id = match (frames.first(), frames.last()) {
             (
@@ -754,20 +841,34 @@ impl MotionDetector {
         self.last_window_id = window_id;
 
         let motion_ts = self.detect_in_frames(&frames);
-        if motion_ts.is_some() {
-            self.last_motion_wall_ms = Some(now_ms);
-        } else if !self.armed
-            && self
-                .last_motion_wall_ms
-                .is_some_and(|last| now_ms.saturating_sub(last) >= MIN_REARM_CALM_MS)
-        {
-            // A sustained calm gap ends the episode; a later movement can trigger again.
-            self.armed = true;
-            self.last_motion_wall_ms = None;
+        if !self.armed {
+            let calm_gap = self.last_motion_wall_ms.is_some_and(|last| {
+                now_ms.saturating_sub(last) >= MIN_REARM_CALM_MS
+            });
+            // A whole-window calm result ends the episode immediately; otherwise wait
+            // until the live scene has been calm AND the triggering frames have scrolled
+            // past the ring-start window. Slow exposure drift in the window must not
+            // keep a real camera permanently disarmed.
+            let episode_left_ring_start = self.last_motion_ts_ms.is_some_and(|ts| {
+                frames.first().is_some_and(|first| first.ts_ms > ts)
+            });
+            let over_cap = self
+                .disarmed_since_wall_ms
+                .is_some_and(|since| now_ms.saturating_sub(since) >= MAX_DISARM_MS);
+            if (calm_gap && (motion_ts.is_none() || episode_left_ring_start)) || over_cap {
+                self.armed = true;
+                self.disarmed_since_wall_ms = None;
+                self.last_motion_wall_ms = None;
+                self.last_motion_ts_ms = None;
+            }
         }
 
         if motion_ts.is_some() && self.armed {
             self.armed = false;
+            self.disarmed_since_wall_ms = Some(now_ms);
+            self.last_motion_wall_ms = Some(now_ms);
+            self.last_motion_ts_ms = newest_live.map(|(ts, _)| ts);
+            self.last_live_id = newest_live;
             true
         } else {
             false
@@ -784,6 +885,7 @@ impl MotionDetector {
     /// ring must not trigger a second export for the same episode.
     pub fn on_ring_cleared(&mut self) {
         self.last_window_id = None;
+        self.last_live_id = None;
         self.cache.clear();
         self.order.clear();
         self.pair_cache.clear();
@@ -898,6 +1000,36 @@ mod tests {
             masked_frame_diff_pct(&base, &top, Some(&center), MotionMaskPattern::Center, 20)
                 .unwrap();
         assert_eq!(pct_corner, 0.0, "center mask must ignore top strip");
+    }
+
+    #[test]
+    fn full_mask_fast_path_requires_all_monitored_bits() {
+        // 3x3 = 9 pixels, 2 mask bytes (7 padding bits). This mask sets 9 bits in
+        // total (7 valid + 2 padding) while leaving pixel (0, 0) unmonitored.
+        let base = RgbImage::from_pixel(3, 3, image::Rgb([10, 10, 10]));
+        let mut moved = base.clone();
+        moved.put_pixel(0, 0, image::Rgb([240, 240, 240]));
+        let mask = [0x7Fu8, 0xC0];
+        let pct = masked_rgb_diff_pct(
+            &base,
+            &moved,
+            Some(&mask),
+            MotionMaskPattern::Full,
+            PIXEL_DIFF_TOLERANCE,
+        )
+        .unwrap();
+        assert_eq!(pct, 0.0, "unmonitored pixel must not take the full-mask fast path");
+
+        // Setting the remaining valid bit makes every pixel monitored.
+        let full_pct = masked_rgb_diff_pct(
+            &RgbImage::from_pixel(3, 3, image::Rgb([10, 10, 10])),
+            &moved,
+            Some(&[0xFF, 0x80]),
+            MotionMaskPattern::Full,
+            PIXEL_DIFF_TOLERANCE,
+        )
+        .unwrap();
+        assert!(full_pct > 90.0, "full mask must detect the change, got {full_pct}%");
     }
 
     #[test]
@@ -1499,6 +1631,60 @@ mod tests {
             triggers.len(),
             2,
             "separate episodes must trigger (got {triggers:?})"
+        );
+    }
+
+    #[test]
+    fn detector_re_arms_after_slow_camera_drift() {
+        // A real camera has slow scene/exposure drift: consecutive frames change by
+        // less than the pixel tolerance, but the oldest frame in the inspection window
+        // differs from later frames by more than the threshold. That must not permanently
+        // lock out re-arming after a trigger.
+        let cfg = CaptureConfig {
+            movement_detection: true,
+            movement_threshold: 5,
+            movement_window_secs: 1,
+            movement_mask: MotionMaskPattern::Full,
+            movement_pixel_tolerance: 20,
+            ..Default::default()
+        };
+        let ring = RingBuffer::new(8_000, 16 * 1024 * 1024, false);
+        let mut detector = MotionDetector::new(&cfg);
+        let mut triggers = Vec::new();
+        // 180 frames at 66 ms = ~12 s; a distinct large event at step 150.
+        for step in 0..180i64 {
+            let ts = step * 66;
+            let jpeg = if (150..154).contains(&step) {
+                // Obvious event covering ~40% of the frame.
+                jpeg_with_rect(0, 0, 25, 24)
+            } else {
+                // Smooth triangular brightness drift (+/-4 per frame) on 25% of the
+                // frame: consecutive diff is below tolerance, 15-frame baseline diff
+                // stays above it even after the global illumination shift is removed.
+                let phase = step % 90;
+                let ramp = if phase < 45 { phase } else { 90 - phase };
+                let shade = (30 + 4 * ramp) as u8;
+                let mut img = RgbImage::from_pixel(W, H, image::Rgb([10, 10, 10]));
+                for y in 0..30 {
+                    for x in 10..20 {
+                        img.put_pixel(x, y, image::Rgb([shade, shade, shade]));
+                    }
+                }
+                let mut out = Vec::new();
+                image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 95)
+                    .encode_image(&img)
+                    .unwrap();
+                Bytes::from(out)
+            };
+            ring.push(video(ts, jpeg));
+            if detector.check_ring_at(&ring, ts) {
+                triggers.push(ts);
+                detector.on_ring_cleared();
+            }
+        }
+        assert!(
+            triggers.len() >= 2,
+            "a distinct motion event after slow camera drift must trigger (got {triggers:?})"
         );
     }
 
