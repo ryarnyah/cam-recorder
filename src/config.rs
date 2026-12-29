@@ -109,6 +109,10 @@ pub struct StorageConfig {
     pub audio_encoder: String,
     /// Path to the ffmpeg binary.
     pub ffmpeg: PathBuf,
+    /// Move the mp4 index (`moov`) to the front of the file so players can start
+    /// playback without fetching the whole recording first. Costs one extra
+    /// read+rewrite pass over the output file. Ignored for other containers.
+    pub faststart: bool,
     /// Automatically delete persisted recordings older than this many seconds.
     /// None or 0 keeps recordings forever.
     pub retention_secs: Option<u64>,
@@ -177,6 +181,7 @@ impl Default for StorageConfig {
             video_encoder: "libx264".to_string(),
             audio_encoder: "aac".to_string(),
             ffmpeg: PathBuf::from("ffmpeg"),
+            faststart: true,
             retention_secs: None,
             burn_timestamp: false,
             timestamp_font: None,

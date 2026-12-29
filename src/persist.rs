@@ -989,6 +989,12 @@ fn ffmpeg_args(
     }
     args.push("-t".into());
     args.push(format!("{duration_secs:.3}").into());
+    if storage.faststart && storage.container == "mp4" {
+        // Optional second pass: rewrites the output with the index up front so
+        // browsers can stream it. Off by config when export IO matters more.
+        args.push("-movflags".into());
+        args.push("+faststart".into());
+    }
     args.push(output.as_os_str().to_os_string());
     args
 }
@@ -1108,9 +1114,30 @@ mod tests {
         assert_eq!(value_after("-framerate"), "15.152");
         // The input codec is declared (image2pipe's probe can report codec "none").
         assert_eq!(value_after("-c:v"), "mjpeg");
-        // Frames arrive over stdin: no concat playlist and no extra mp4 rewrite pass.
+        // Frames arrive over stdin: no concat playlist.
         assert!(!as_str.iter().any(|a| a == "concat"), "{as_str:?}");
-        assert!(!as_str.iter().any(|a| a == "+faststart"), "{as_str:?}");
+        // mp4 keeps the playback index up front by default (one extra pass).
+        assert!(as_str.iter().any(|a| a == "+faststart"), "{as_str:?}");
+
+        // ...and can be disabled to keep the export single-pass.
+        let mut single_pass = storage;
+        single_pass.faststart = false;
+        let args = ffmpeg_args(
+            &single_pass,
+            15.0,
+            None,
+            Path::new("/tmp/out.mp4"),
+            1.0,
+            0,
+            false,
+        );
+        assert!(!args.iter().any(|a| a == "+faststart"), "{args:?}");
+
+        // -movflags is a mov muxer option: never pass it to another container.
+        let mut mkv = single_pass;
+        mkv.container = "mkv".into();
+        let args = ffmpeg_args(&mkv, 15.0, None, Path::new("/tmp/out.mkv"), 1.0, 0, false);
+        assert!(!args.iter().any(|a| a == "+faststart"), "{args:?}");
     }
 
     #[test]

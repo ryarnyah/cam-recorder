@@ -199,6 +199,30 @@ async fn persist_exports_ring_to_playable_file() {
         assert!(streams.contains("video"), "no video stream: {streams}");
         assert!(streams.contains("audio"), "no audio stream: {streams}");
     }
+
+    // faststart is on by default: the playback index (moov) must come before the
+    // media data (mdat) so a browser can start streaming without downloading the
+    // whole recording first.
+    let file = std::fs::read(&out).unwrap();
+    let mut offset = 0usize;
+    let mut first_index_box = None;
+    while offset + 8 <= file.len() {
+        let size = u32::from_be_bytes(file[offset..offset + 4].try_into().unwrap()) as usize;
+        if size < 8 {
+            break;
+        }
+        let kind = &file[offset + 4..offset + 8];
+        if kind == b"moov" || kind == b"mdat" {
+            first_index_box = Some(kind);
+            break;
+        }
+        offset += size;
+    }
+    assert_eq!(
+        first_index_box,
+        Some(&b"moov"[..]),
+        "mp4 index (moov) must precede mdat for progressive playback"
+    );
 }
 
 async fn https_request(

@@ -57,6 +57,10 @@ container = "mp4"                # mp4 | mkv | webm
 video_encoder = "libx264"        # libx264 (mp4/mkv) | copy | libvpx / libvpx-vp9 (webm)
 audio_encoder = "aac"            # aac (mp4/mkv) | libopus (webm/mkv) | none
 ffmpeg = "ffmpeg"
+# Rewrite each mp4 with its index (moov) up front so browsers can start playback
+# without downloading the whole recording. Costs one extra read+rewrite pass per
+# export; set false for minimum disk IO. Ignored for mkv/webm.
+faststart = true
 # Burn the capture date and time (system local time) into every exported frame.
 # Requires a re-encoding video_encoder (not "copy") and a font for ffmpeg's drawtext;
 # if the overlay fails, the export still succeeds without it.
