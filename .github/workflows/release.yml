@@ -8,6 +8,8 @@ jobs:
   release-deb:
     name: Build .deb package
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     # Build inside the oldest supported target distro (Raspberry Pi OS Trixie =
     # Debian 13, glibc 2.41). Cross-building on a newer distro makes
     # dpkg-shlibdeps read the build host's cross shlibs and emit a libc6
